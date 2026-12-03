@@ -67,13 +67,13 @@ tools/post-execute
 
 ## 安装
 
-**Web profile：** 从 npm 安装：
+**Web profile（推荐）：** 从 npm 安装。npm 上的版本与 GitHub Release 同步，是唯一推荐的安装入口：
 
 ```bash
 dsh plugin --profile web add dsh-write-guard
 ```
 
-或从仓库安装（想跟最新提交时）：
+或从仓库安装（仅在需要跟进尚未发布的提交时）：
 
 ```bash
 git clone https://github.com/t4ngk1ng-droid/dsh-write-guard.git
