@@ -1,5 +1,7 @@
 # dsh-write-guard
 
+[![Listed on dsh-plugin.org](https://dsh-plugin.org/badges/listed.svg)](https://dsh-plugin.org/plugins/t4ngk1ng-droid/dsh-write-guard)
+
 > ### 你允许 Agent 写 `setup.ps1`，不等于你允许它写进去的每一行。
 >
 > 路径规则只回答"这个工具能不能写这里"。它看不见这次准备写进去的内容——同一份 `setup.ps1`，可以是正常的解压安装步骤，也可以是下载一段远程脚本直接执行。dsh-write-guard 在写入前检查内容，写入后读回文件核对实际落盘结果。
