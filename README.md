@@ -10,7 +10,7 @@
 
 上图是同一个路径、同一个文件名的两次写入。左边只是"这是个脚本"，右边是"这个脚本会下载并执行代码"。
 
-适用于会让 Agent 改代码、写脚本或运行 Shell 的 DSH 用户。插件使用 Node.js 内置模块，要求 Node.js >= 20.0.0，零运行时依赖。**[安装](#安装)**：`dsh plugin add dsh-write-guard`，或从仓库安装。
+**dsh-write-guard**（别名 **dsh防护**）是面向 DeepSeek Harness 的 DSH 文件写入防护插件：在 Agent 写入前检查拟写入内容与可识别的 Shell 写入目标，写入后读回校验并记录审计信息。使用 Node.js 内置模块，要求 Node.js >= 20.0.0，零运行时依赖。**[安装](#安装)**：`dsh plugin add dsh-write-guard`，或从仓库安装。
 
 初次试用建议先设 `dry-run`：只记录"本来会拦什么"，不实际拦截；跑一两天看审计，确认没有误报再切 `enforce`。
 
