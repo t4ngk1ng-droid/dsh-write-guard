@@ -30,12 +30,13 @@ import { fileURLToPath } from 'node:url'
 import { DEFAULT_CONFIG, normalizeConfig } from './lib/config.js'
 import { readOverrides, updateOverrides } from './lib/runtime-file.js'
 import { scanToolCall, extname } from './lib/scanner.js'
-import { extractShellWrites, linkShellMoves, writeCategory } from './lib/shell.js'
+import { confirmedReplacement, extractShellWrites, linkShellMoves, writeCategory } from './lib/shell.js'
 import { BINARY_EXTENSIONS, RULES, SCRIPT_EXTENSIONS } from './lib/patterns.js'
 import { findRulesFile, loadRulesFile, mergeRules, RULES_FILE_NAME } from './lib/rules-file.js'
 import { createAudit, defaultAuditFile, defaultQuarantineDir, dshHome, verifyChain } from './lib/audit.js'
 import { createNotifier } from './lib/notify.js'
 import { createVerifier } from './lib/postwrite.js'
+import { approvalSummary, createActivity } from './lib/activity.js'
 import { patchRefused, patchTargets, reconcilePatch } from './lib/patch.js'
 import { quarantineWrite } from './lib/quarantine.js'
 import { verifyIntegrity } from './lib/integrity.js'
@@ -107,13 +108,32 @@ function defineTool(options) {
 /** Ring buffer of recent decisions for `write_guard_status`. */
 function createRecent(capacity = 50) {
   const items = []
+  const anonymous = new WeakMap()
+  function session(exec) {
+    const value = exec?.agent?.session
+    const id = value?.id || value?.header?.id
+    if (id) return id
+    if (!value || typeof value !== 'object') return null
+    if (!anonymous.has(value)) anonymous.set(value, Symbol())
+    return anonymous.get(value)
+  }
+  const workspace = exec => exec?.agent?.session?.header?.cwd ?? process.cwd()
   return {
-    push(item) {
-      items.unshift(item)
+    push(exec, item) {
+      items.unshift({ owner: session(exec), cwd: workspace(exec), ...item })
       if (items.length > capacity) items.length = capacity
     },
-    list() {
-      return items.slice()
+    list(exec, recordId) {
+      // Never hand the pipeline a reference to our pending activity rows.
+      const key = session(exec)
+      if (key === null) return []
+      const own = items.filter(entry => entry.owner === key && entry.cwd === workspace(exec) &&
+        (recordId === undefined || entry.activity.id === recordId))
+      return own.map(({ owner, cwd, activity, ...item }) => ({
+        ...item, hits: [...item.hits], id: activity.id, mode: activity.mode, outcome: activity.outcome,
+        ...(activity.afterScore !== undefined && { afterScore: activity.afterScore, afterReasons: [...activity.afterReasons] }),
+        ...(activity.issue && { blocked: activity.blocked }),
+      }))
     },
   }
 }
@@ -453,6 +473,7 @@ export function apply(ctx, rawConfig = {}) {
   })
   const verifier = createVerifier({ maxVerifyBytes: config.maxVerifyBytes, logger: ctx.logger })
   const recent = createRecent()
+  const activity = createActivity()
   const stats = {
     scanned: 0,
     allowed: 0,
@@ -549,7 +570,18 @@ export function apply(ctx, rawConfig = {}) {
   // ---------------------------------------------------------------------
   // Shared bookkeeping for a scan result
   // ---------------------------------------------------------------------
-  function finalize(exec, scan, source, patch) {
+  function recordDecision(exec, record, dynamic = false) {
+    const row = activity.start({ ...record, dynamic }, exec.arguments)
+    recent.push(exec, {
+      activity: row, at: row.at, source: record.source, tool: exec.name, target: record.target,
+      decision: record.decision, score: record.score, hits: (record.hits ?? []).map(h => h.id),
+      quarantineFile: record.quarantineFile ?? null,
+    })
+    audit?.append({ ...record, activityId: row.id })
+    return row
+  }
+
+  function finalize(exec, scan, source, patch, dynamic) {
     stats.scanned++
     if (scan.decision === 'allow') stats.allowed++
     else if (scan.decision === 'ask') stats.asked++
@@ -584,17 +616,7 @@ export function apply(ctx, rawConfig = {}) {
       }
     }
 
-    recent.push({
-      at: new Date().toISOString(),
-      source,
-      tool: exec.name,
-      target: scan.path,
-      decision: scan.decision,
-      score: scan.score,
-      hits: scan.hits.map((h) => h.id),
-      quarantineFile: record.quarantineFile ?? null,
-    })
-    audit?.append(record)
+    const row = recordDecision(exec, record, dynamic)
     if (!scan.dryRun) notifier.alert({
       target: scan.path,
       decision: scan.decision,
@@ -603,7 +625,7 @@ export function apply(ctx, rawConfig = {}) {
       hits: scan.hits,
       quarantineFile: record.quarantineFile ?? null,
     })
-    return record
+    return row
   }
 
   // ---------------------------------------------------------------------
@@ -617,25 +639,31 @@ export function apply(ctx, rawConfig = {}) {
     const cwd = exec.agent?.session?.header?.cwd ?? process.cwd()
     let verdict = 'allow'
     let reason = ''
+    let scanFailed = false
     // Preserve patch order until the host reports which operations ran.
     const pendingVerify = []
+    const rows = []
     const byPath = new Map()
-    const rememberWrite = (write, tool, expectedSha, decision) => {
-      if (!config.verifyWrites || (config.mode !== 'dry-run' && decision === 'deny')) return
+    const rememberWrite = (write, tool, expectedSha, row) => {
+      rows.push(row)
+      const { decision } = row
+      if (config.mode !== 'dry-run' && decision === 'deny') return
+      if (!config.verifyWrites) return activity.finish(row, 'disabled')
+      if (write.source === 'extract') return activity.finish(row, 'unsupported')
       // A dynamic target (variable, substitution, glob) is not the path Node
       // can open later; verifying it would report the wrong file as missing.
       if (write.dynamic) {
         audit?.append({ event: 'write-verify', tool, callId: String(exec.callId ?? ''), target: write.path,
-          status: 'skipped', dryRun: config.mode === 'dry-run', reason: 'dynamic target or unresolved working directory' })
-        return
+          status: 'skipped', activityId: row.id, dryRun: config.mode === 'dry-run', reason: 'dynamic target or unresolved working directory' })
+        return activity.finish(row, 'dynamic')
       }
       const absPath = verifier.absolutePath(write.path, cwd)
       const previous = byPath.get(absPath)
       if (previous) {
         if (!write.skipVerify) previous.allowAbsent = false
-        return
+        return activity.finish(row, 'grouped')
       }
-      const info = { path: write.path, cwd, absPath, tool, expectedSha, decision,
+      const info = { path: write.path, cwd, absPath, tool, expectedSha, decision, row,
         allowAbsent: !!write.skipVerify, dryRun: config.mode === 'dry-run', patch: write.patch }
       if (!write.patch) byPath.set(absPath, info)
       pendingVerify.push(info)
@@ -648,7 +676,7 @@ export function apply(ctx, rawConfig = {}) {
         const inspect = (name, args, patch) => {
           const scan = scanToolCall({ name, args, cwd }, config, rules)
           if (!scan) return
-          finalize(exec, scan, 'tool', patch)
+          const row = finalize(exec, scan, 'tool', patch)
           if (!scan.dryRun && escalates(verdict, scan.decision)) {
             verdict = scan.decision
             reason = scan.reason
@@ -656,7 +684,10 @@ export function apply(ctx, rawConfig = {}) {
           // Only full replacements and additions have a known final hash.
           if (scan.path && name !== 'apply_patch') {
             const sha = exec.name === 'write' || patch?.kind === 'add' ? scan.sha256 || null : null
-            rememberWrite({ path: scan.path, patch }, exec.name, sha, scan.decision)
+            rememberWrite({ path: scan.path, patch }, exec.name, sha, row)
+          } else {
+            rows.push(row)
+            activity.finish(row, 'unsupported')
           }
         }
         const targets = exec.name === 'apply_patch' ? patchTargets(exec.arguments) : []
@@ -698,13 +729,13 @@ export function apply(ctx, rawConfig = {}) {
               scan.score = Math.max(scan.score, config.askThreshold)
               scan.reason = `write-guard 拦截（ask，风险分 ${scan.score}）：${write.path} 的路径含动态变量或执行目录不确定，无法确认最终目标`
             }
-            finalize(exec, scan, `shell:${write.source}`)
+            const row = finalize(exec, scan, `shell:${write.source}`, undefined, write.dynamic)
             stats.shellWrites++
-            if (scan.decision !== 'allow' && !scan.dryRun) {
-              verdict = worst(verdict, scan.decision)
-              reason = reason || scan.reason
+            if (!scan.dryRun && escalates(verdict, scan.decision)) {
+              verdict = scan.decision
+              reason = scan.reason
             }
-            rememberWrite(write, exec.name, null, scan.decision)
+            rememberWrite(write, exec.name, null, row)
           }
 
           for (const candidate of extracted.unknown) {
@@ -734,36 +765,27 @@ export function apply(ctx, rawConfig = {}) {
                   : `无法检查写入内容（${write.source}）`
                 : '低风险目标',
             }
-            audit?.append(record)
-            recent.push({
-              at: new Date().toISOString(),
-              source: `shell:${write.source}`,
-              tool: exec.name,
-              target: write.path,
-              decision,
-              score: record.score,
-              hits: [],
-              quarantineFile: null,
-            })
+            const row = recordDecision(exec, record, write.dynamic)
             if (decision === 'ask' && !record.dryRun) {
               verdict = worst(verdict, 'ask')
               reason = reason || `write-guard：${write.path} 的写入内容来自 ${write.source}，无法静态检查，需要确认`
             }
             // Extraction targets are directories and need a recursive scanner;
             // file-producing redirects/downloads can be verified directly.
-            if (write.source !== 'extract') rememberWrite(write, exec.name, null, decision)
+            rememberWrite(write, exec.name, null, row)
           }
           if (config.shellChecks.copy !== false) linkShellMoves(extracted, pendingVerify, cwd)
         }
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
+      scanFailed = true
       ctx.logger?.warn?.(`write-guard: scan failed for ${exec.name}: ${message}`)
       // Fail-open applies to the failed scan only; it must not erase a deny
       // already established for another target in the same tool call.
       if (config.mode !== 'dry-run' && config.onScannerError !== 'allow') {
         verdict = worst(verdict, 'ask')
-        reason = reason || `write-guard 扫描失败（${message}），需要人工确认本次写入`
+        if (verdict === 'ask') reason = `write-guard 扫描失败（${message}），需要人工确认本次写入`
       }
     }
 
@@ -773,12 +795,18 @@ export function apply(ctx, rawConfig = {}) {
         verdict = 'deny'
         reason = 'write-guard：无法关联写后校验（缺少 callId 或待校验队列已满），本次写入未执行'
       } else if (!remembered) {
+        for (const info of pendingVerify) activity.finish(info.row, 'untracked')
         ctx.logger?.warn?.(`write-guard: post-write verification could not be tracked for ${exec.name}`)
       }
     }
-    if (verdict === 'deny') verifier.take(exec) // clear any stale entry for a reused id
+    activity.call(config.mode, verdict)
+    if (verdict === 'deny') {
+      for (const row of rows) activity.finish(row, 'denied')
+      verifier.take(exec) // clear any stale entry for a reused id
+    }
     if (verdict === 'allow') return next()
-    return { kind: verdict, reason: reason || 'write-guard: blocked' }
+    const displayReason = verdict === 'ask' && !scanFailed ? approvalSummary(rows) : undefined
+    return { kind: verdict, reason: reason || 'write-guard: blocked', ...(displayReason && { displayReason }) }
   })
 
   // ---------------------------------------------------------------------
@@ -788,8 +816,18 @@ export function apply(ctx, rawConfig = {}) {
     // Consume before running downstream hooks so a throw cannot leave a stale
     // callId entry that a later invocation accidentally picks up.
     const infos = verifier.take(exec)
-    const decision = await next()
-    if (infos.length === 0 || decision?.kind === 'block' || config.mode === 'off' || !config.verifyWrites) return decision
+    let decision
+    try {
+      decision = await next()
+    } catch (error) {
+      for (const info of infos) activity.finish(info.row, 'interrupted')
+      throw error
+    }
+    if (infos.length === 0) return decision
+    if (decision?.kind === 'block' || config.mode === 'off' || !config.verifyWrites) {
+      for (const info of infos) activity.finish(info.row, decision?.kind === 'block' ? 'interrupted' : 'disabled')
+      return decision
+    }
     // Only the host's structured pre-dispatch failures prove the body never
     // ran. An ordinary tool error can leave partial output on disk.
     const failed = result?.isError === true
@@ -810,14 +848,21 @@ export function apply(ctx, rawConfig = {}) {
 
     if (exec.name === 'apply_patch' && !neverRan) reconcilePatch(infos, result)
     for (const info of infos) {
-      const check = { event: 'write-verify', tool: exec.name, callId: String(exec.callId ?? ''), target: info.path, dryRun }
+      const check = { event: 'write-verify', tool: exec.name, callId: String(exec.callId ?? ''), target: info.path, dryRun, activityId: info.row.id }
+      const issue = (outcome, extra) => activity.finish(info.row, outcome, {
+        blocked: !dryRun && config.verifyPolicy === 'block', reviewOnly: dryRun, ...extra,
+      })
       if (info.patch) check.patch = { ...info.patch, outcome: info.outcome }
       if (neverRan || info.skip) {
+        activity.finish(info.row, neverRan ? 'not-run' : 'skipped')
         audit?.append({ ...check, status: 'skipped', reason: neverRan ? error.code : info.skip })
         continue
       }
       if (info.patch?.kind === 'delete') {
         const removal = verifier.verifyDeletion(info)
+        if (removal.status === 'deleted') activity.finish(info.row, 'deleted')
+        else if (failed) activity.finish(info.row, 'skipped')
+        else issue('unverified')
         audit?.append({ ...check, ...removal })
         if (removal.status !== 'deleted' && !failed) block(`write-guard: 无法确认补丁已删除 ${info.path}，请核对实际结果。`)
         continue
@@ -827,7 +872,9 @@ export function apply(ctx, rawConfig = {}) {
 
       // Only the "nothing was written" case is skipped for a failed tool.
       // An existing file still goes through the hash and full-file scan.
-      if (verified.status === 'missing' && (failed || (info.allowAbsent && verified.code === 'ENOENT'))) {
+      if (verified.status === 'missing' &&
+          (failed || (verified.code === 'ENOENT' && (info.allowAbsent || confirmedReplacement(info))))) {
+        activity.finish(info.row, info.movedTo && !failed ? 'moved' : 'skipped')
         audit?.append({
           ...check,
           status: 'skipped',
@@ -839,6 +886,7 @@ export function apply(ctx, rawConfig = {}) {
       }
 
       if (verified.status !== 'ok') {
+        issue(verified.status === 'unverified' && verified.size > config.maxVerifyBytes ? 'oversize' : verified.status)
         if (verified.status === 'tampered') stats.tampered++
         audit?.append({
           ...check,
@@ -884,6 +932,7 @@ export function apply(ctx, rawConfig = {}) {
         // A .ps1 that was already reviewed as `ask` must not be blocked again
         // merely because the post-pass sees the same script extension.
         if (rescan && escalates(info.decision, rescan.decision)) {
+          issue('rescan', { hits: rescan.hits, score: rescan.score })
           if (!dryRun && config.verifyPolicy === 'block') stats.rescanBlocked++
           let quarantineFile = null
           const record = {
@@ -917,10 +966,12 @@ export function apply(ctx, rawConfig = {}) {
               `（${rescan.hits.map((h) => h.id).join(',') || '路径/字节检查'}，风险分 ${rescan.score}）。` +
               '文件已经落盘且未自动删除或回滚，请停止后续执行并人工核对。',
           )
-        } else if (dryRun || info.patch) {
-          audit?.append({ ...check, status: 'ok', size: verified.size })
+        } else {
+          activity.finish(info.row, rescan ? 'ok' : 'skipped')
+          if (dryRun || info.patch) audit?.append({ ...check, status: info.row.outcome, size: verified.size })
         }
       } catch (error) {
+        issue('scan-error')
         const message = error instanceof Error ? error.message : String(error)
         ctx.logger?.warn?.(`write-guard: post-write rescan failed for ${info.path}: ${message}`)
         audit?.append({
@@ -1023,8 +1074,10 @@ export function apply(ctx, rawConfig = {}) {
     defineTool({
       name: 'write_guard_status',
       description:
-        'Report the write-guard configuration, live counters, rule sources, self-integrity status, and the most recent blocked/asked writes (including quarantine file paths). Read-only.',
-      parameters: { type: 'object', properties: {} },
+        'Report write-guard settings, process counters and recent decisions for this session. Use recordId to look up one number from the activity panel. Read-only.',
+      parameters: { type: 'object', properties: {
+        recordId: { type: 'integer', minimum: 1, description: 'Optional activity number from this plugin instance.' },
+      } },
       output: {
         schema: {
           type: 'object',
@@ -1056,9 +1109,11 @@ export function apply(ctx, rawConfig = {}) {
           pendingRestart: pendingRestart(),
           maxVerifyBytes: config.maxVerifyBytes,
           stats: { ...stats },
+          activityCounts: activity.counts(),
           rules: rulesStatus(cwd),
           integrity,
-          recent: recent.list(),
+          recent: recent.list(exec, args?.recordId),
+          ...(args?.recordId !== undefined && { requestedId: args.recordId }),
           auditFile: config.audit ? config.auditFile || defaultAuditFile() : '',
           auditHealth: audit?.status() ?? null,
           quarantineDir: config.quarantine ? quarantineDir : '',
@@ -1300,6 +1355,7 @@ export function apply(ctx, rawConfig = {}) {
             sendJson(res, 200, {
               ok: true,
               ...settingsSnapshot(),
+              activity: activity.snapshot(audit?.status()),
               available: availableSwitches(),
               defaults: publicConfig(normalizeConfig({})),
               // The logical path only: the panel has no use for the host's
@@ -1397,23 +1453,28 @@ function formatStatus(value) {
   const s = value.stats
   const lines = [
     `write-guard mode=${value.mode} block>=${value.blockThreshold} ask>=${value.askThreshold}`,
-    `扫描 ${s.scanned} | 放行 ${s.allowed} | 转人工 ${s.asked} | 拒绝 ${s.denied} | 隔离 ${s.quarantined}`,
-    `shell 写入 ${s.shellWrites} | 写后校验 ${s.verified} | 哈希不符 ${s.tampered} | 二次扫描拦截 ${s.rescanBlocked}`,
+    `写前目标 ${s.scanned}（含试运行） | 放行 ${s.allowed} | 建议复核 ${s.asked} | 建议拒绝 ${s.denied} | 隔离 ${s.quarantined}`,
+    `shell 写入 ${s.shellWrites} | 尝试校验 ${s.verified} | 哈希不符 ${s.tampered} | 二次扫描拦截 ${s.rescanBlocked}`,
     `规则: 内置 ${value.rules.builtin} | 文件 ${value.rules.file} | 自定义 ${value.rules.customLoaded}`,
     `自校验: ${value.integrity.status}${value.integrity.changed?.length ? ` (changed=${value.integrity.changed.join(',')})` : ''}`,
     value.auditFile ? `审计: ${value.auditFile}` : '审计: 关闭',
     value.quarantineDir ? `隔离区: ${value.quarantineDir}` : '隔离区: 关闭',
   ]
+  for (const [mode, data] of Object.entries(value.activityCounts ?? {})) {
+    if (data.targets || data.requests) lines.push(`${mode} · 目标 ${data.targets} | 建议复核 ${data.ask} | 向宿主请求审批 ${data.requests} 次 | 校验通过 ${data.checked} | 写后异常 ${data.issues}`)
+  }
   if (value.pendingRestart?.length) lines.push(`重启后生效：${value.pendingRestart.join('、')}`)
   if (value.auditHealth?.failed) {
     const { failed, lastSuccess, lastError } = value.auditHealth
     lines.push(`审计写入失败 ${failed} 次，最近成功时间 ${lastSuccess ?? '暂无'}，当前状态 ${lastError ?? '已恢复'}`)
   }
   if (value.rules.error) lines.push(`规则加载异常：${value.rules.error}`)
+  if (value.requestedId && !value.recent.length) lines.push('原会话中未找到此记录。编号随重启重置，仅保留最近 50 个目标。')
   if (value.recent.length) {
     lines.push('最近决策:')
     for (const item of value.recent.slice(0, 10)) {
-      lines.push(`  ${item.at} ${item.decision} ${item.target} (${item.score}) ${item.hits.join(',')}`)
+      const score = item.afterScore === undefined ? item.score : item.score + ' → ' + item.afterScore
+      lines.push(`  #${item.id} ${item.at} ${item.mode} ${item.decision} ${item.target} (${score}) ${item.outcome} ${item.hits.join(',')}`)
     }
   }
   return lines.join('\n')
