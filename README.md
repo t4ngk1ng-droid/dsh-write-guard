@@ -18,6 +18,10 @@
 
 **只想了解它会拦什么？** 看[中文介绍](GUIDE-zh.md)，其中列出了默认策略、遇到确认时该怎么看，以及它做不到什么。
 
+**0.8 新增[安全恢复](docs/recovery-0.8.zh.md)。** 编辑后又手改了文件？旧版可以另存为独立副本，手改内容留在原处。原位补回仅用于已确认删除且仍空闲的路径。快照默认关闭，开启后会在本机保存未加密的原文件内容。
+
+旧版原件最多 1 MiB，恢复预览最多读回 8 MiB 的当前文件。超过上限会停止恢复。请保留当前文件，不要为恢复而截断它。
+
 **0.7 新增防护记录。** 在 Web 设置的“写入防护”中，可分别查看执行和试运行，筛选写后异常，展开对照写前评分与完整文件复扫结果。面板不展示文件名、命令或正文。详见[设计依据、同类实现与 40 个工作流用例](docs/research-0.7.zh.md)。
 
 本项目授权 [DSH Plugin](https://dsh-plugin.org/) 收录本仓库，并在该站展示插件信息。
@@ -126,6 +130,7 @@ Windows 上的 `add` 依赖 pnpm；还没有 pnpm 时，先运行 `corepack enab
           cmdlets: true            # Set-Content、Out-File、New-Item、Start-Process
           copy: true               # cp、mv、Copy-Item、Move-Item、dd of=
         verifyWrites: true         # 写后哈希校验 + 全文二次扫描
+        snapshots: false           # 显式开启后保留部分直接写入前的原件
         verifyPolicy: block        # 哈希不符、读取失败或二次扫描升级：block | audit
         entropy: true
         integrity: true
@@ -157,6 +162,7 @@ Windows 上的 `add` 依赖 pnpm；还没有 pnpm 时，先运行 `corepack enab
 | `shellChecks.*`（9 类） | true | 关闭某类后，该类不再上报；同一命令中的其他写入仍单独检查 |
 | `shellUnknownPolicy` | `ask` | `allow`：内容不可检查的写入直接放行 |
 | `verifyWrites` | true | 不做写后校验 |
+| `snapshots` | false | 在 Web 设置或 profile 显式开启。仅执行模式且开启写后校验时生效。最多 50 份、合计 16 MiB，7 天过期 |
 | `verifyPolicy` | `block` | `audit`：哈希不符、无法完成校验或重扫升级时只记录，不由此阻断 |
 | `contentChecks.*`（14 类） | true | 该类内容检测不再扫描 |
 | `entropy` | true | 不做高熵串检测 |

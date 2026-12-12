@@ -37,6 +37,7 @@ import { createAudit, defaultAuditFile, defaultQuarantineDir, dshHome, verifyCha
 import { createNotifier } from './lib/notify.js'
 import { createVerifier } from './lib/postwrite.js'
 import { approvalSummary, createActivity } from './lib/activity.js'
+import { createSnapshots } from './lib/snapshots.js'
 import { patchRefused, patchTargets, reconcilePatch } from './lib/patch.js'
 import { quarantineWrite } from './lib/quarantine.js'
 import { verifyIntegrity } from './lib/integrity.js'
@@ -133,6 +134,7 @@ function createRecent(capacity = 50) {
         ...item, hits: [...item.hits], id: activity.id, mode: activity.mode, outcome: activity.outcome,
         ...(activity.afterScore !== undefined && { afterScore: activity.afterScore, afterReasons: [...activity.afterReasons] }),
         ...(activity.issue && { blocked: activity.blocked }),
+        ...(activity.snapshot && { snapshot: activity.snapshot, snapshotKey: activity.snapshotKey }),
       }))
     },
   }
@@ -212,6 +214,7 @@ function mergeRuntime(current, set, clear) {
  */
 const RUNTIME_KEYS = new Set([
   'mode',
+  'snapshots',
   'blockThreshold',
   'askThreshold',
   'maxScanBytes',
@@ -328,6 +331,7 @@ function publicConfig(config) {
     shellGuard: config.shellGuard,
     shellUnknownPolicy: config.shellUnknownPolicy,
     verifyWrites: config.verifyWrites,
+    snapshots: config.snapshots,
     verifyPolicy: config.verifyPolicy,
     entropy: config.entropy,
     entropyThreshold: config.entropyThreshold,
@@ -450,6 +454,10 @@ export function apply(ctx, rawConfig = {}) {
     // Keep the running services and the reported live policy in sync.
     config = { ...savedConfig }
     for (const key of RESTART_ONLY) config[key] = mountedConfig[key]
+    if (!config.snapshots || !config.verifyWrites || config.mode !== 'enforce') {
+      snapshots?.reset()
+      for (const infos of verifier.pending.values()) snapshots?.finish(infos, false)
+    }
     const snapshot = settingsSnapshot()
     const applied = snapshot.pendingRestart.length ? 'restart-required' : 'immediately'
     return { ok: true, ...snapshot, file: runtimeConfigFile, applied }
@@ -474,6 +482,8 @@ export function apply(ctx, rawConfig = {}) {
   const verifier = createVerifier({ maxVerifyBytes: config.maxVerifyBytes, logger: ctx.logger })
   const recent = createRecent()
   const activity = createActivity()
+  const home = dshHome()
+  let snapshots
   const stats = {
     scanned: 0,
     allowed: 0,
@@ -797,6 +807,14 @@ export function apply(ctx, rawConfig = {}) {
       } else if (!remembered) {
         for (const info of pendingVerify) activity.finish(info.row, 'untracked')
         ctx.logger?.warn?.(`write-guard: post-write verification could not be tracked for ${exec.name}`)
+      } else if (config.snapshots && config.mode === 'enforce' && WRITE_TOOL_NAMES.has(exec.name) &&
+          isAbsolute(exec.agent?.session?.header?.cwd ?? '') && isAbsolute(home)) {
+        try {
+          snapshots ??= createSnapshots(home, audit)
+          snapshots.capture(pendingVerify, verifier.pending)
+        } catch {
+          for (const info of pendingVerify) info.row.snapshot = 'failed'
+        }
       }
     }
     activity.call(config.mode, verdict)
@@ -821,11 +839,13 @@ export function apply(ctx, rawConfig = {}) {
       decision = await next()
     } catch (error) {
       for (const info of infos) activity.finish(info.row, 'interrupted')
+      snapshots?.finish(infos, false)
       throw error
     }
     if (infos.length === 0) return decision
     if (decision?.kind === 'block' || config.mode === 'off' || !config.verifyWrites) {
       for (const info of infos) activity.finish(info.row, decision?.kind === 'block' ? 'interrupted' : 'disabled')
+      snapshots?.finish(infos, false)
       return decision
     }
     // Only the host's structured pre-dispatch failures prove the body never
@@ -983,6 +1003,7 @@ export function apply(ctx, rawConfig = {}) {
       }
     }
 
+    snapshots?.finish(infos, config.snapshots && !dryRun && !neverRan, failed)
     return blocked ?? decision
   })
 
@@ -1110,6 +1131,7 @@ export function apply(ctx, rawConfig = {}) {
           maxVerifyBytes: config.maxVerifyBytes,
           stats: { ...stats },
           activityCounts: activity.counts(),
+          snapshots: config.snapshots,
           rules: rulesStatus(cwd),
           integrity,
           recent: recent.list(exec, args?.recordId),
@@ -1152,6 +1174,9 @@ export function apply(ctx, rawConfig = {}) {
       async execute(args) {
         const set = args?.set && typeof args.set === 'object' && !Array.isArray(args.set) ? args.set : null
         const clear = Array.isArray(args?.clear) ? args.clear.map(String) : []
+        if ((set && Object.hasOwn(set, 'snapshots')) || clear.includes('snapshots')) {
+          return { ok: false, error: 'Snapshot consent is managed in Web settings or the profile.' }
+        }
         if (!set && clear.length === 0) {
           return { ok: true, ...settingsSnapshot(), available: availableSwitches() }
         }
@@ -1384,6 +1409,19 @@ export function apply(ctx, rawConfig = {}) {
               throw Object.assign(new Error(message), { statusCode: 400 })
             }
             if (!payload || typeof payload !== 'object' || Array.isArray(payload)) bad('body must be an object')
+            if (Object.hasOwn(payload, 'recovery')) {
+              if (Object.keys(payload).length !== 1) bad('separate recovery from settings changes')
+              if (!snapshots || !config.snapshots || config.mode !== 'enforce' || !config.verifyWrites) {
+                sendJson(res, 409, { ok: false, error: '当前没有可用的恢复记录，请从原项目使用本地恢复命令。' })
+                return
+              }
+              try {
+                sendJson(res, 200, { ok: true, recovery: snapshots.web(payload.recovery) })
+              } catch {
+                sendJson(res, 409, { ok: false, error: '恢复未能确认。文件或预览可能已变化，快照可能失效，或副本已存在。请检查副本目录并重新预览。' })
+              }
+              return
+            }
             if ('set' in payload && (!payload.set || typeof payload.set !== 'object' || Array.isArray(payload.set))) {
               bad('set must be an object')
             }
@@ -1430,7 +1468,11 @@ export function apply(ctx, rawConfig = {}) {
   // (including older adapters) may expose only the basic context API.
   if (typeof ctx.inject === 'function') ctx.inject(['webServer', 'connection'], mountSettings)
   else mountSettings(ctx)
-  const flush = () => audit?.close()
+  const flush = () => {
+    snapshots?.reset()
+    for (const infos of verifier.pending.values()) snapshots?.finish(infos, false)
+    return audit?.close()
+  }
   if (typeof ctx.effect === 'function') ctx.effect(() => flush)
   else ctx.on('dispose', flush)
 }
@@ -1464,6 +1506,7 @@ function formatStatus(value) {
     if (data.targets || data.requests) lines.push(`${mode} · 目标 ${data.targets} | 建议复核 ${data.ask} | 向宿主请求审批 ${data.requests} 次 | 校验通过 ${data.checked} | 写后异常 ${data.issues}`)
   }
   if (value.pendingRestart?.length) lines.push(`重启后生效：${value.pendingRestart.join('、')}`)
+  if (value.snapshots) lines.push('写前快照已启用，仅在执行模式且启用写后校验时记录。')
   if (value.auditHealth?.failed) {
     const { failed, lastSuccess, lastError } = value.auditHealth
     lines.push(`审计写入失败 ${failed} 次，最近成功时间 ${lastSuccess ?? '暂无'}，当前状态 ${lastError ?? '已恢复'}`)
@@ -1474,7 +1517,8 @@ function formatStatus(value) {
     lines.push('最近决策:')
     for (const item of value.recent.slice(0, 10)) {
       const score = item.afterScore === undefined ? item.score : item.score + ' → ' + item.afterScore
-      lines.push(`  #${item.id} ${item.at} ${item.mode} ${item.decision} ${item.target} (${score}) ${item.outcome} ${item.hits.join(',')}`)
+      const snapshot = item.snapshot ? ' | 快照 ' + (item.snapshotKey || item.snapshot) : ''
+      lines.push(`  #${item.id} ${item.at} ${item.mode} ${item.decision} ${item.target} (${score}) ${item.outcome} ${item.hits.join(',')}${snapshot}`)
     }
   }
   return lines.join('\n')
