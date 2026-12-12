@@ -58,6 +58,13 @@ test('duplicate ids are rejected', () => {
   assert.throws(() => loadRulesFile(file), /duplicate rule id/)
 })
 
+test('a project policy can be cleared only with an explicit empty rules array', () => {
+  for (const invalid of [[], {}, { rules: null }, { rule: [] }, { rules: 'disabled' }]) {
+    assert.throws(() => loadRulesFile(tempRules(invalid).file), /must (contain an object|be an array)/)
+  }
+  assert.deepEqual(loadRulesFile(tempRules({ rules: [] }).file).rules, [])
+})
+
 test('empty patterns are rejected', () => {
   const { file } = tempRules({ rules: [{ id: 'x', severity: 50, patterns: [] }] })
   assert.throws(() => loadRulesFile(file), /patterns must be a non-empty array/)

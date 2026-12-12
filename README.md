@@ -256,7 +256,11 @@ Agent 通过 `write_guard_config` 把允许修改的字段写入 `<DSH_HOME>/wri
 
 `shellChecks` 按子键合并：只写 `{ "shellChecks": { "extract": false } }`，其余 8 类继续沿用各自设置。上例中的“恢复默认”指清除该组**运行时覆盖**，回到 profile；profile 未指定的值才回到出厂默认。
 
-**核对当前配置**  可用 `write_guard_config` 查看已保存的 `config`、实际运行的 `effective` 和需要重启的 `pendingRestart`。其中 `audit`、`auditHashChain`、`notify`、`notifyMinScore`、`integrity` 和 `maxVerifyBytes` 在装载时确定。`quarantine` 开关即时生效，`notifyCommand` 等命令或路径字段请在 profile 中维护。多个实例共用配置时，保存会合并磁盘上的最新改动，已运行的其他实例不会自动刷新。
+**核对当前配置**  可用 `write_guard_config` 查看已保存的 `config`、实际运行的 `effective` 和需要重启的 `pendingRestart`。其中 `audit`、`auditHashChain`、`notify`、`notifyMinScore`、`integrity` 和 `maxVerifyBytes` 在装载时确定。`quarantine` 开关即时生效，`notifyCommand` 等命令或路径字段请在 profile 中维护。旧版运行时配置里的未知字段或仅限 profile 的字段会被忽略，下一次保存时移除。
+
+多个实例共用 `DSH_HOME` 时，保存会合并磁盘上的最新改动。0.8.1 会在采集与保存前重新检查共享的快照开关，其他设置不会跨实例自动刷新。详见[恢复指南](docs/recovery-0.8.zh.md)。
+
+**更新项目规则**  规则文件须为包含 `rules` 数组的 JSON 对象。要清空自定义规则，请明确写入 `{"rules":[]}`。结构或语法错误时保留该文件上一版有效规则。首次加载失败时按 `onScannerError` 处理，并在启用审计时记录脱敏的 `write-scan-error` 事件。
 
 **审计连续性**  切换哈希链模式并重启后，首次追加会保留旧日志段，按新格式另起一段。每个带链段单独校验。尾行损坏时插件保留原文件，`write_guard_status` 中的 `auditHealth` 会显示写入失败次数和最近成功时间。
 
@@ -275,7 +279,9 @@ Agent 通过 `write_guard_config` 把允许修改的字段写入 `<DSH_HOME>/wri
 {"ts":"2026-11-08T07:41:02.113Z","event":"write-decision","tool":"bash","source":"shell:echo","target":"payload.ps1","decision":"deny","score":100,"sha256":"…","hits":[{"id":"download-exec-api","severity":90,"title":"通过 .NET 网络 API 下载并执行"}],"prev":"…","hash":"…"}
 ```
 
-审计日志超过 5 MB 自动轮转。`write_guard_verify_chain` 检查单个日志段内各条记录的链接，能报告中间断链。没有外部保存的可信链头，就不能证明尾部未被截断。
+审计日志超过 5 MB 自动轮转。`write_guard_verify_chain` 校验当前文件前会等待本实例已经排队的记录。它检查单个日志段内各条记录的链接，无法发现从未成功写入的事件。另查 `auditHealth` 的失败计数。没有外部保存的可信链头，就不能证明尾部未被截断。
+
+关闭外部通知或审计后，符合条件的提醒仍会写入本机 `alerts.jsonl`，其中可含目标路径和规则标题。插件自校验对单个安装文件的读取上限为 4 MiB。升级后请按下文核对版本与基线。
 
 通知：设 `notify: true` 并配 `notifyCommand`，消息通过环境变量 `WG_MESSAGE` 传入，不会拼进命令行。例如（PowerShell + BurntToast）：
 
@@ -295,7 +301,7 @@ notifyCommand: powershell -NoProfile -Command "New-BurntToastNotification -Text 
 1. **启发式，不是签名引擎。** 新变种、强混淆、分片写入都能绕过。二次扫描补上了"写完才看得出"的那一类，但不能证明安全。
 2. **Shell 解析不是完整解释器。** 它能识别 `cp`/`mv`、`dd of=` 等常见写入目标，不代表能还原复制的内容或每种参数组合。变量、命令替换和 glob 目标按动态写入处理，默认转审批。`python -c`/`node -e` 内的 `open(...)`、`awk`/`sed -i` 以及深层嵌套的 `bash -c` 仍无法静态还原。heredoc 的数据正文不会被当作命令；`bash <<EOF` / `cat <<EOF | bash` 的脚本正文会递归解析，`python`/`node` 等非 Shell 解释器的 heredoc 正文转审批。未闭合或动态 delimiter 仍可能被误读。
 3. **不扫描磁盘上已有的文件。** 只管"这次要写什么"和"刚写完的是什么"；已落盘的二进制请用 Windows Defender 或 `dsh-secure-audit`。
-4. **`ask` 之后由审批链决定。** 配了 `dsh-auto-review` 是第二个模型在答，否则是你本人。
+4. **`ask` 之后由宿主审批链决定。** DSH 的审批策略、自动审批服务和宿主版本都会影响结果。请求次数不能证明有人手动确认。启用前请用无害样例检查当前环境如何处理审批，尤其是无界面的会话。
 5. **超限只扫前缀。** `truncatePolicy: allow` 会明确承担未扫描后缀的风险。
 6. **成功执行不等于每个分支都写了文件。** `verifyPolicy: block` 下，普通写入缺失仍阻断。对于 Bash 中能静态判断的短路（如 `test -d . || …`），仅宽免未执行分支的 `ENOENT`；已有目标仍重扫，不能判定的分支仍须校验。`cd sub && …` 中的相对目标按 `sub` 校验；目录依赖变量或条件合流而不能确定时，按动态目标策略处理，不猜测落盘位置。PowerShell 内置 cmdlet 明确生效的 `-WhatIf` 和非文件 `Env:` 写入不登记为文件，外层重定向仍单独检查。
 7. **写后校验有读取上限。** 目标超过 `maxVerifyBytes`（默认 8 MB）时不会被当作已验证。在 `verifyPolicy: block` 下这会阻断后续；如果经常写更大的文件，可调高上限并重启，或明确选择只记录的 `audit` 策略。

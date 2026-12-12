@@ -2,6 +2,7 @@
 import { createInterface } from 'node:readline/promises'
 import { isAbsolute, join } from 'node:path'
 import { dshHome } from '../lib/audit.js'
+import { sameWorkspace } from '../lib/recovery-io.js'
 import { createSnapshotStore } from '../lib/snapshot-store.js'
 import { createRecovery, snapshotDirectory } from '../lib/recovery.js'
 
@@ -16,7 +17,7 @@ async function main([action = 'list', key, flag, ...rest]) {
     throw new Error(usage)
   }
   const store = createSnapshotStore(snapshotDirectory(home))
-  const rows = store.list().filter(row => row.cwd === cwd)
+  const rows = store.list().filter(row => sameWorkspace(row.cwd, cwd))
   if (action === 'list') {
     if (!rows.length) console.log('当前工作目录没有有效快照。请核对 DSH_HOME 和原会话的工作目录。')
     for (const row of rows) console.log(row.id.slice(0, 16), new Date(row.createdAt).toISOString(),

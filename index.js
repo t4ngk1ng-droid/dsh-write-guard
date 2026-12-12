@@ -23,6 +23,7 @@
  * @module dsh-write-guard
  */
 
+import { randomUUID } from 'node:crypto'
 import { readFileSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -30,14 +31,14 @@ import { fileURLToPath } from 'node:url'
 import { DEFAULT_CONFIG, normalizeConfig } from './lib/config.js'
 import { readOverrides, updateOverrides } from './lib/runtime-file.js'
 import { scanToolCall, extname } from './lib/scanner.js'
-import { confirmedReplacement, extractShellWrites, linkShellMoves, writeCategory } from './lib/shell.js'
+import { confirmedReplacement, extractShellWrites, linkShellMoves, resolveShellTarget, writeCategory } from './lib/shell.js'
 import { BINARY_EXTENSIONS, RULES, SCRIPT_EXTENSIONS } from './lib/patterns.js'
 import { findRulesFile, loadRulesFile, mergeRules, RULES_FILE_NAME } from './lib/rules-file.js'
 import { createAudit, defaultAuditFile, defaultQuarantineDir, dshHome, verifyChain } from './lib/audit.js'
 import { createNotifier } from './lib/notify.js'
 import { createVerifier } from './lib/postwrite.js'
 import { approvalSummary, createActivity } from './lib/activity.js'
-import { createSnapshots } from './lib/snapshots.js'
+import { createSnapshots, confirmDeletions } from './lib/snapshots.js'
 import { patchRefused, patchTargets, reconcilePatch } from './lib/patch.js'
 import { quarantineWrite } from './lib/quarantine.js'
 import { verifyIntegrity } from './lib/integrity.js'
@@ -121,8 +122,10 @@ function createRecent(capacity = 50) {
   const workspace = exec => exec?.agent?.session?.header?.cwd ?? process.cwd()
   return {
     push(exec, item) {
-      items.unshift({ owner: session(exec), cwd: workspace(exec), ...item })
+      const entry = { owner: session(exec), cwd: workspace(exec), ...item }
+      items.unshift(entry)
       if (items.length > capacity) items.length = capacity
+      return entry
     },
     list(exec, recordId) {
       // Never hand the pipeline a reference to our pending activity rows.
@@ -134,7 +137,8 @@ function createRecent(capacity = 50) {
         ...item, hits: [...item.hits], id: activity.id, mode: activity.mode, outcome: activity.outcome,
         ...(activity.afterScore !== undefined && { afterScore: activity.afterScore, afterReasons: [...activity.afterReasons] }),
         ...(activity.issue && { blocked: activity.blocked }),
-        ...(activity.snapshot && { snapshot: activity.snapshot, snapshotKey: activity.snapshotKey }),
+        ...(activity.snapshot && { snapshot: activity.snapshot }),
+        ...(activity.snapshotKey && { snapshotKey: activity.snapshotKey }),
       }))
     },
   }
@@ -245,6 +249,29 @@ const RUNTIME_KEYS = new Set([
 const CHECK_GROUP_KEYS = {
   shellChecks: new Set(Object.keys(DEFAULT_CONFIG.shellChecks)),
   contentChecks: new Set(Object.keys(DEFAULT_CONFIG.contentChecks)),
+}
+
+// Treat migrated files like panel submissions. Discard unsupported fields
+// independently so a stale key cannot disable another saved preference.
+function runtimeFields(input) {
+  const out = {}
+  for (const [key, value] of Object.entries(input)) {
+    if (!RUNTIME_KEYS.has(key)) continue
+    if (key === 'snapshots') {
+      // A malformed opt-out must not disappear on an unrelated settings save
+      // and inadvertently re-enable a profile that previously opted in.
+      out.snapshots = value === true
+      continue
+    }
+    const allowed = CHECK_GROUP_KEYS[key]
+    if (allowed) {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) continue
+      out[key] = Object.fromEntries(Object.entries(value).filter(([k, v]) => allowed.has(k) && typeof v === 'boolean'))
+    } else if (typeof value === typeof DEFAULT_CONFIG[key]) {
+      out[key] = value
+    }
+  }
+  return out
 }
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
@@ -386,8 +413,15 @@ export function apply(ctx, rawConfig = {}) {
   // loader config so a switch can be flipped without editing the profile.
   const runtimeConfigFile = join(dshHome(), 'write-guard', 'config.json')
   let initialOverrides = {}
+  let consentRevision
   try {
-    initialOverrides = readOverrides(runtimeConfigFile)
+    const loaded = readOverrides(runtimeConfigFile)
+    consentRevision = loaded.snapshotRevision
+    delete loaded.snapshotRevision
+    initialOverrides = runtimeFields(loaded)
+    if (JSON.stringify(loaded) !== JSON.stringify(initialOverrides)) {
+      ctx.logger?.warn?.('write-guard: ignored invalid or obsolete runtime settings. Saving will remove those fields.')
+    }
   } catch (error) {
     ctx.logger?.warn?.(`write-guard: cannot load runtime settings, using profile: ${error.message}`)
   }
@@ -417,11 +451,33 @@ export function apply(ctx, rawConfig = {}) {
   let config = mountedConfig
   const builtinRules = RULES
 
+  // The snapshot switch is shared consent. Check it again before taking or
+  // storing a copy, including when another instance controls the same home.
+  function refreshConsent() {
+    let enabled = false
+    let revision
+    try {
+      const disk = readOverrides(runtimeConfigFile)
+      enabled = Object.hasOwn(disk, 'snapshots') ? disk.snapshots === true : rawConfig.snapshots === true
+      revision = disk.snapshotRevision
+    } catch {
+      // A settings read failure must never extend permission to store originals.
+    }
+    if (enabled !== config.snapshots || revision !== consentRevision) {
+      snapshots?.reset()
+      consentRevision = revision
+      savedConfig = { ...savedConfig, snapshots: enabled }
+      config = { ...config, snapshots: enabled }
+    }
+    return enabled
+  }
+
   function pendingRestart() {
     return [...RESTART_ONLY].filter((key) => RUNTIME_KEYS.has(key) && savedConfig[key] !== mountedConfig[key])
   }
 
   function settingsSnapshot() {
+    refreshConsent()
     return {
       config: publicConfig(savedConfig),
       effective: publicConfig(config),
@@ -440,7 +496,7 @@ export function apply(ctx, rawConfig = {}) {
   const saveRuntimeConfig = async (set, clear) => {
     assertRuntimePatch(set, clear)
     savedConfig = await updateOverrides(runtimeConfigFile, (current) => {
-      const overrides = mergeRuntime(current, set, clear)
+      const overrides = mergeRuntime(runtimeFields(current), set, clear)
       let candidate
       try {
         candidate = mergeConfig(overrides)
@@ -449,6 +505,13 @@ export function apply(ctx, rawConfig = {}) {
       }
       const rejected = invalidRuntimeValue(overrides, candidate)
       if (rejected) throw Object.assign(new Error(rejected), { statusCode: 400 })
+      // This internal marker is never accepted from the Web or model. A
+      // peer must notice a revoke/re-enable cycle even if it missed the off state.
+      if (overrides.snapshots !== current.snapshots) {
+        overrides.snapshotRevision = randomUUID()
+      } else if (typeof current.snapshotRevision === 'string') {
+        overrides.snapshotRevision = current.snapshotRevision
+      }
       return { overrides, candidate }
     })
     // Keep the running services and the reported live policy in sync.
@@ -456,7 +519,6 @@ export function apply(ctx, rawConfig = {}) {
     for (const key of RESTART_ONLY) config[key] = mountedConfig[key]
     if (!config.snapshots || !config.verifyWrites || config.mode !== 'enforce') {
       snapshots?.reset()
-      for (const infos of verifier.pending.values()) snapshots?.finish(infos, false)
     }
     const snapshot = settingsSnapshot()
     const applied = snapshot.pendingRestart.length ? 'restart-required' : 'immediately'
@@ -481,6 +543,7 @@ export function apply(ctx, rawConfig = {}) {
   })
   const verifier = createVerifier({ maxVerifyBytes: config.maxVerifyBytes, logger: ctx.logger })
   const recent = createRecent()
+  const recentByRow = new WeakMap()
   const activity = createActivity()
   const home = dshHome()
   let snapshots
@@ -582,11 +645,12 @@ export function apply(ctx, rawConfig = {}) {
   // ---------------------------------------------------------------------
   function recordDecision(exec, record, dynamic = false) {
     const row = activity.start({ ...record, dynamic }, exec.arguments)
-    recent.push(exec, {
+    const item = {
       activity: row, at: row.at, source: record.source, tool: exec.name, target: record.target,
       decision: record.decision, score: record.score, hits: (record.hits ?? []).map(h => h.id),
       quarantineFile: record.quarantineFile ?? null,
-    })
+    }
+    recentByRow.set(row, recent.push(exec, item))
     audit?.append({ ...record, activityId: row.id })
     return row
   }
@@ -641,7 +705,32 @@ export function apply(ctx, rawConfig = {}) {
   // ---------------------------------------------------------------------
   // Pre-execute gate
   // ---------------------------------------------------------------------
+  const dispatched = new WeakSet()
+  const observedPre = new WeakSet()
+  const stagedHost = typeof ctx.waterfall === 'function' && typeof ctx.tools.get === 'function'
+  ctx.on('tools/execute', (exec, next) => {
+    dispatched.add(exec)
+    return next()
+  })
+
+  function abandon(exec) {
+    const infos = verifier.take(exec, true)
+    if (!infos.length) return
+    const started = dispatched.has(exec)
+    for (const info of infos) {
+      activity.finish(info.row, started ? 'interrupted' : 'not-run')
+      audit?.append({ event: 'write-verify', tool: exec.name, activityId: info.row.id,
+        dryRun: info.dryRun, status: 'skipped', reason: started ? 'dispatch interrupted' : 'not dispatched' })
+    }
+    snapshots?.finish(infos, started && !infos[0].dryRun && config.mode === 'enforce' &&
+      config.verifyWrites && refreshConsent(), true)
+  }
+
+  // A failed approval service or dispatch wrapper may go straight to the
+  // final event without post-execute. Never consume another call's entries.
+  ctx.on('tools/result', abandon)
   ctx.on('tools/pre-execute', async (exec, next) => {
+    observedPre.add(exec)
     // `off` must be a real off switch: no rules file loading, no scanner
     // failure path, no shell-unknown policy. Returning before any work also
     // keeps a malformed project rules file from turning into an `ask`.
@@ -671,9 +760,11 @@ export function apply(ctx, rawConfig = {}) {
       const previous = byPath.get(absPath)
       if (previous) {
         if (!write.skipVerify) previous.allowAbsent = false
+        previous.decision = worst(previous.decision, decision)
         return activity.finish(row, 'grouped')
       }
       const info = { path: write.path, cwd, absPath, tool, expectedSha, decision, row,
+        directoryTarget: write.directoryTarget,
         allowAbsent: !!write.skipVerify, dryRun: config.mode === 'dry-run', patch: write.patch }
       if (!write.patch) byPath.set(absPath, info)
       pendingVerify.push(info)
@@ -753,7 +844,7 @@ export function apply(ctx, rawConfig = {}) {
             const write = inSession(candidate)
             const ext = extname(write.path)
             const riskyPath = BINARY_EXTENSIONS.has(ext) || SCRIPT_EXTENSIONS.has(ext)
-            const needsApproval = write.dynamic || riskyPath || UNKNOWN_CONTENT_SOURCES.has(write.source)
+            const needsApproval = write.dynamic || write.review || riskyPath || UNKNOWN_CONTENT_SOURCES.has(write.source)
             const decision = needsApproval ? (config.shellUnknownPolicy === 'ask' ? 'ask' : 'allow') : 'allow'
             stats.scanned++
             stats.shellWrites++
@@ -790,6 +881,16 @@ export function apply(ctx, rawConfig = {}) {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       scanFailed = true
+      const fallback = config.onScannerError === 'allow' ? 'allow' : 'ask'
+      const failure = recordDecision(exec, {
+        event: 'write-scan-error', source: 'scanner', target: '', tool: exec.name,
+        callId: String(exec.callId ?? ''), dryRun: config.mode === 'dry-run', decision: fallback,
+        score: fallback === 'ask' ? config.askThreshold : 0,
+      })
+      stats.scanned++
+      if (fallback === 'ask') stats.asked++
+      else stats.allowed++
+      activity.finish(failure, 'scan-failed')
       ctx.logger?.warn?.(`write-guard: scan failed for ${exec.name}: ${message}`)
       // Fail-open applies to the failed scan only; it must not erase a deny
       // already established for another target in the same tool call.
@@ -807,11 +908,14 @@ export function apply(ctx, rawConfig = {}) {
       } else if (!remembered) {
         for (const info of pendingVerify) activity.finish(info.row, 'untracked')
         ctx.logger?.warn?.(`write-guard: post-write verification could not be tracked for ${exec.name}`)
-      } else if (config.snapshots && config.mode === 'enforce' && WRITE_TOOL_NAMES.has(exec.name) &&
+      } else if (config.mode === 'enforce' && WRITE_TOOL_NAMES.has(exec.name) && refreshConsent() &&
           isAbsolute(exec.agent?.session?.header?.cwd ?? '') && isAbsolute(home)) {
         try {
-          snapshots ??= createSnapshots(home, audit)
-          snapshots.capture(pendingVerify, verifier.pending)
+          snapshots ??= createSnapshots(home, audit, () => {
+            const revision = consentRevision
+            return refreshConsent() && revision === consentRevision
+          })
+          snapshots.capture(pendingVerify)
         } catch {
           for (const info of pendingVerify) info.row.snapshot = 'failed'
         }
@@ -820,9 +924,17 @@ export function apply(ctx, rawConfig = {}) {
     activity.call(config.mode, verdict)
     if (verdict === 'deny') {
       for (const row of rows) activity.finish(row, 'denied')
-      verifier.take(exec) // clear any stale entry for a reused id
     }
-    if (verdict === 'allow') return next()
+    if (verdict === 'allow') {
+      try {
+        const decision = await next()
+        if (decision?.kind === 'deny' || decision?.kind === 'cancel') abandon(exec)
+        return decision
+      } catch (error) {
+        abandon(exec)
+        throw error
+      }
+    }
     const displayReason = verdict === 'ask' && !scanFailed ? approvalSummary(rows) : undefined
     return { kind: verdict, reason: reason || 'write-guard: blocked', ...(displayReason && { displayReason }) }
   })
@@ -833,30 +945,39 @@ export function apply(ctx, rawConfig = {}) {
   ctx.on('tools/post-execute', async (exec, result, next) => {
     // Consume before running downstream hooks so a throw cannot leave a stale
     // callId entry that a later invocation accidentally picks up.
-    const infos = verifier.take(exec)
-    let decision
-    try {
-      decision = await next()
-    } catch (error) {
-      for (const info of infos) activity.finish(info.row, 'interrupted')
-      snapshots?.finish(infos, false)
-      throw error
-    }
-    if (infos.length === 0) return decision
-    if (decision?.kind === 'block' || config.mode === 'off' || !config.verifyWrites) {
-      for (const info of infos) activity.finish(info.row, decision?.kind === 'block' ? 'interrupted' : 'disabled')
-      snapshots?.finish(infos, false)
-      return decision
-    }
+    const infos = verifier.take(exec, stagedHost || observedPre.has(exec))
+    if (!infos.length) return next()
     // Only the host's structured pre-dispatch failures prove the body never
     // ran. An ordinary tool error can leave partial output on disk.
     const failed = result?.isError === true
     const error = result?.error?.info
     const neverRan = failed && (
-      (error?.name === 'ApprovalError' && ['APPROVAL_REJECTED', 'APPROVAL_CANCELLED', 'APPROVAL_UNAVAILABLE'].includes(error.code))
+      (stagedHost && !dispatched.has(exec))
+      || (['write', 'edit'].includes(exec.name) && error?.name === 'FsError' &&
+        ['FS_NOT_OBSERVED', 'FS_STALE_VERSION'].includes(error.code))
+      || (error?.name === 'ApprovalError' && ['APPROVAL_REJECTED', 'APPROVAL_CANCELLED', 'APPROVAL_UNAVAILABLE'].includes(error.code))
       || (error?.name === 'AbortError' && error.code === 'ABORTED_BEFORE_DISPATCH')
       || (exec.name === 'apply_patch' && patchRefused(result))
     )
+    try {
+      if (exec.name === 'apply_patch' && !neverRan) {
+        reconcilePatch(infos, result)
+        confirmDeletions(infos, result)
+      }
+      const decision = await next()
+      if (decision?.kind === 'block' || config.mode === 'off' || !config.verifyWrites) {
+        for (const info of infos) activity.finish(info.row, decision?.kind === 'block' ? 'interrupted' : 'disabled')
+        return decision
+      }
+      return verifyResults(exec, infos, failed, neverRan, error, decision)
+    } finally {
+      for (const info of infos) activity.finish(info.row, 'interrupted')
+      snapshots?.finish(infos, !infos[0].dryRun && !neverRan && config.mode === 'enforce' &&
+        config.verifyWrites && refreshConsent(), failed)
+    }
+  })
+
+  function verifyResults(exec, infos, failed, neverRan, error, decision) {
     const dryRun = infos[0].dryRun || config.mode === 'dry-run'
 
     let blocked = null
@@ -866,8 +987,11 @@ export function apply(ctx, rawConfig = {}) {
       }
     }
 
-    if (exec.name === 'apply_patch' && !neverRan) reconcilePatch(infos, result)
     for (const info of infos) {
+      if (!neverRan && info.directoryTarget) {
+        resolveShellTarget(info)
+        recentByRow.get(info.row).target = info.path
+      }
       const check = { event: 'write-verify', tool: exec.name, callId: String(exec.callId ?? ''), target: info.path, dryRun, activityId: info.row.id }
       const issue = (outcome, extra) => activity.finish(info.row, outcome, {
         blocked: !dryRun && config.verifyPolicy === 'block', reviewOnly: dryRun, ...extra,
@@ -875,10 +999,11 @@ export function apply(ctx, rawConfig = {}) {
       if (info.patch) check.patch = { ...info.patch, outcome: info.outcome }
       if (neverRan || info.skip) {
         activity.finish(info.row, neverRan ? 'not-run' : 'skipped')
-        audit?.append({ ...check, status: 'skipped', reason: neverRan ? error.code : info.skip })
+        audit?.append({ ...check, status: 'skipped', reason: neverRan ? error?.code ?? 'not dispatched' : info.skip })
         continue
       }
       if (info.patch?.kind === 'delete') {
+        stats.verified++
         const removal = verifier.verifyDeletion(info)
         if (removal.status === 'deleted') activity.finish(info.row, 'deleted')
         else if (failed) activity.finish(info.row, 'skipped')
@@ -971,6 +1096,10 @@ export function apply(ctx, rawConfig = {}) {
               verified.text,
             )
             record.quarantineFile = quarantineFile
+            if (quarantineFile) {
+              stats.quarantined++
+              recentByRow.get(info.row).quarantineFile = quarantineFile
+            }
           }
           audit?.append(record)
           if (!dryRun) notifier.alert({
@@ -987,7 +1116,9 @@ export function apply(ctx, rawConfig = {}) {
               '文件已经落盘且未自动删除或回滚，请停止后续执行并人工核对。',
           )
         } else {
-          activity.finish(info.row, rescan ? 'ok' : 'skipped')
+          const changed = rescan && rescan.score !== info.row.score
+          activity.finish(info.row, rescan ? 'ok' : 'skipped',
+            changed ? { score: rescan.score, hits: rescan.hits } : {})
           if (dryRun || info.patch) audit?.append({ ...check, status: info.row.outcome, size: verified.size })
         }
       } catch (error) {
@@ -1003,9 +1134,8 @@ export function apply(ctx, rawConfig = {}) {
       }
     }
 
-    snapshots?.finish(infos, config.snapshots && !dryRun && !neverRan, failed)
     return blocked ?? decision
-  })
+  }
 
   // ---------------------------------------------------------------------
   // Tools
@@ -1032,7 +1162,7 @@ export function apply(ctx, rawConfig = {}) {
           additionalProperties: true,
           properties: {
             decision: { type: 'string', enum: ['allow', 'ask', 'deny'] },
-            score: { type: 'integer' },
+            score: { type: 'number' },
             hits: {
               type: 'array',
               items: {
@@ -1041,7 +1171,7 @@ export function apply(ctx, rawConfig = {}) {
                 properties: {
                   id: { type: 'string' },
                   category: { type: 'string' },
-                  severity: { type: 'integer' },
+                  severity: { type: 'number' },
                   title: { type: 'string' },
                 },
               },
@@ -1131,7 +1261,7 @@ export function apply(ctx, rawConfig = {}) {
           maxVerifyBytes: config.maxVerifyBytes,
           stats: { ...stats },
           activityCounts: activity.counts(),
-          snapshots: config.snapshots,
+          snapshots: refreshConsent(),
           rules: rulesStatus(cwd),
           integrity,
           recent: recent.list(exec, args?.recordId),
@@ -1271,7 +1401,9 @@ export function apply(ctx, rawConfig = {}) {
             type: 'text',
             text: value.ok
               ? `write-guard: 审计链完整，${value.records} 条记录（${value.file}）`
-              : `write-guard: 审计链断裂 @ 第 ${value.brokenAt} 条：${value.reason}`,
+              : Number.isInteger(value.brokenAt)
+                ? 'write-guard: 审计链断裂 @ 第 ' + (value.brokenAt + 1) + ' 条：' + value.reason
+                : 'write-guard: 无法读取审计记录。' + value.reason,
           },
         ],
       },
@@ -1282,6 +1414,7 @@ export function apply(ctx, rawConfig = {}) {
           typeof args?.file === 'string' && args.file
             ? args.file
             : config.auditFile || defaultAuditFile()
+        if (audit && resolve(file) === resolve(config.auditFile || defaultAuditFile())) await audit.flush()
         return { ...verifyChain(file), file }
       },
     }),
@@ -1411,7 +1544,7 @@ export function apply(ctx, rawConfig = {}) {
             if (!payload || typeof payload !== 'object' || Array.isArray(payload)) bad('body must be an object')
             if (Object.hasOwn(payload, 'recovery')) {
               if (Object.keys(payload).length !== 1) bad('separate recovery from settings changes')
-              if (!snapshots || !config.snapshots || config.mode !== 'enforce' || !config.verifyWrites) {
+              if (!snapshots || !refreshConsent() || config.mode !== 'enforce' || !config.verifyWrites) {
                 sendJson(res, 409, { ok: false, error: '当前没有可用的恢复记录，请从原项目使用本地恢复命令。' })
                 return
               }
@@ -1470,7 +1603,8 @@ export function apply(ctx, rawConfig = {}) {
   else mountSettings(ctx)
   const flush = () => {
     snapshots?.reset()
-    for (const infos of verifier.pending.values()) snapshots?.finish(infos, false)
+    snapshots = undefined
+    verifier.pending.clear()
     return audit?.close()
   }
   if (typeof ctx.effect === 'function') ctx.effect(() => flush)

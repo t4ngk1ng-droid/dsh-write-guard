@@ -55,7 +55,10 @@ function setup(t, config = {}) {
     }) : await pre()
     if (kind === 'delete') unlinkSync(file)
     else writeFileSync(file, 'generated')
-    assert.equal((await post()).kind, 'accept')
+    const result = kind === 'delete' ? { value: { phase: 'commit', cancelled: false, operations: [
+      { index: 0, kind: 'delete', status: 'completed', path: file, changes: [{ path: file, before: 'private revision', after: null }] },
+    ] } } : {}
+    assert.equal((await post(result)).kind, 'accept')
     return store.list()[0]
   }
   return { root, cwd, home, file, store, request, pre, simulate, tools, deny: v => { reject = v } }

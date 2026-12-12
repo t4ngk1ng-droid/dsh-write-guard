@@ -17,13 +17,14 @@ function fixture(t, config = {}) {
   })
   mkdirSync(join(cwd, 'folder'))
   const hooks = new Map()
+  let id = 0
   apply({ on: (name, hook) => hooks.set(name, hook), tools: { register() {} }, logger: { warn() {}, info() {} } },
     { audit: false, integrity: false, quarantine: false, notify: false, ...config })
   return {
     cwd,
     write: file => writeFileSync(join(cwd, file), 'hello'),
     async pre(command, expected = 'allow') {
-      const exec = { name: 'pwsh', callId: 'pwsh', agent: { session: { header: { cwd } } }, arguments: { command } }
+      const exec = { name: 'pwsh', callId: 'pwsh-' + ++id, agent: { session: { header: { cwd } } }, arguments: { command } }
       const result = await hooks.get('tools/pre-execute')(exec, () => ({ kind: 'allow' }))
       assert.equal(result.kind, expected, result.reason)
       return (result = {}) => hooks.get('tools/post-execute')(exec, result, () => ({ kind: 'accept' }))
