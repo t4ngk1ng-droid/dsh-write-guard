@@ -133,6 +133,25 @@ test('POST clear restores defaults', async (t) => {
   assert.equal(body.config.shellChecks.extract, true)
 })
 
+test('settings preserve restart metadata across save, read, no-op and panel reset', async (t) => {
+  const m = mount({ conn: allowAll })
+  t.after(m.restore)
+  const route = m.routes.get('/dsh-write-guard/config')
+  const post = async (patch) => (await call(route, 'POST', JSON.stringify(patch))).body
+  const saved = await post({ set: { audit: true, askThreshold: 45 } })
+  for (const body of [saved, (await call(route, 'GET')).body, await post({})]) {
+    assert.ok(body.restartOnly.includes('audit'))
+    assert.equal(body.config.audit, true)
+    assert.equal(body.effective.audit, false)
+    assert.deepEqual(body.pendingRestart, ['audit'])
+  }
+  const reset = await post({ clear: ['audit'] })
+  assert.ok(reset.restartOnly.includes('audit'))
+  assert.deepEqual(reset.pendingRestart, [])
+  assert.equal(reset.config.audit, false)
+  assert.equal(reset.effective.thresholds.ask, 45)
+})
+
 test('a non-GET/POST method is rejected', async (t) => {
   const m = mount({ conn: allowAll })
   t.after(m.restore)

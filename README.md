@@ -12,7 +12,7 @@
 
 **dsh-write-guard**（别名 **dsh防护**）是面向 DeepSeek Harness 的 DSH 文件写入防护插件：在 Agent 写入前检查拟写入内容与可识别的 Shell 写入目标，写入后读回校验并记录审计信息。使用 Node.js 内置模块，要求 Node.js >= 20.0.0，零运行时依赖。**[安装](#安装)**（Web profile）：`dsh plugin --profile web add dsh-write-guard`，或从仓库安装。
 
-初次试用建议先设 `dry-run`：只记录"本来会拦什么"，不实际拦截；跑一两天看审计，确认没有误报再切 `enforce`。
+初次试用建议先设 `dry-run`。开启写后校验时，插件也会读回能定位的文件，记录写前和写后的判断。试运行不会拦截、隔离或发送告警通知。核对审计日志后再切换到 `enforce`。
 
 > 它检查的是提示注入或误操作可能造成的**文件写入后果**，不判断提示词是否恶意，也不替代杀毒软件。写后阻断不会自动回滚文件。
 
@@ -65,11 +65,13 @@ tools/post-execute
   └─ 不一致或命中 → block，把原因反馈给模型
 ```
 
-写前按 `deny > ask > allow` 合并；`ask` 交给 DSH 审批链。写后检查的是已经发生的写入：`write` 可核对批准内容的哈希，编辑和 Shell 写入主要靠全文重扫。默认 `block` 会把校验失败或风险升级反馈给模型，不会撤销写入。
+写前按 `deny > ask > allow` 合并，`ask` 交给 DSH 审批链。审批拒绝、取消或确认工具尚未执行时，保留原始原因。执行中途失败仍会检查可能已写入的文件。`write` 可核对批准内容的哈希，编辑和 Shell 写入主要靠全文重扫。默认 `block` 会把校验失败或风险升级反馈给模型，不会撤销写入。
+
+启用 DSH 的 `apply_patch` 后，插件按操作扫描补丁中的目标和新内容。新增文件核对完整哈希，更新和移动读回最终文件，删除检查目标是否消失。宿主返回部分完成的报告时，跳过明确未执行的操作。插件只提取 DSH 标准文本补丁的目标，语法校验和实际应用由宿主完成。
 
 ## 安装
 
-**Web profile（推荐）：** 从 npm 安装。npm 上的版本与 GitHub Release 同步，是唯一推荐的安装入口：
+**Web profile（推荐）** 从 npm 安装已发布版本。仓库主分支可能包含尚未发布的修改。
 
 ```bash
 dsh plugin --profile web add dsh-write-guard
@@ -166,7 +168,7 @@ Windows 上的 `add` 依赖 pnpm；还没有 pnpm 时，先运行 `corepack enab
 | `notify` | false | 告警通道 |
 | `onScannerError` | `ask` | `allow`：不因本次扫描异常要求确认；同一调用已得出的更严判定仍保留 |
 
-**首次试用：** `mode: dry-run` 只记录“本来会拦什么”，不执行拦截。跑一两天，核对审计日志里是否有误报，再切换为 `enforce`。
+**首次试用** 可用 `mode: dry-run` 观察日志。写后记录带有 `dryRun: true`，动态路径等无法可靠读回的目标会标记为 `skipped`。切换到 `enforce` 之前，请同时核对写前和写后的记录。
 
 ## 自定义规则
 
@@ -222,7 +224,7 @@ Windows 上的 `add` 依赖 pnpm；还没有 pnpm 时，先运行 `corepack enab
 
 ### 在设置页改开关
 
-打开 **DSH 设置 → 写入防护**，选好类别后点「保存」。多数开关即时生效；`audit`、`notify`、`integrity` 等需要重启。`quarantine` 开关即时生效，隔离目录则在装载时确定。
+打开 **DSH 设置 → 写入防护**，选好类别后点「保存」。多数开关即时生效。面板列出需要重启的字段。「清除本面板的覆盖」只清除面板可编辑项，保留通过工具设置的阈值和大小上限等其他项。
 
 面板通过 `/dsh-write-guard/config` 保存与上次读取值的差异。它和对话工具写同一份覆盖文件，不是两套独立策略。
 
@@ -246,7 +248,9 @@ Agent 通过 `write_guard_config` 把允许修改的字段写入 `<DSH_HOME>/wri
 
 `shellChecks` 按子键合并：只写 `{ "shellChecks": { "extract": false } }`，其余 8 类继续沿用各自设置。上例中的“恢复默认”指清除该组**运行时覆盖**，回到 profile；profile 未指定的值才回到出厂默认。
 
-**保存不等于已经生效。** `audit`、`auditHashChain`、`notify`、`notifyMinScore`、`integrity` 和 `maxVerifyBytes` 在装载时确定，改动后需要重启。`quarantine` 开关即时生效；`notifyCommand` 等命令或路径字段请在 profile 中维护。
+**核对当前配置**  可用 `write_guard_config` 查看已保存的 `config`、实际运行的 `effective` 和需要重启的 `pendingRestart`。其中 `audit`、`auditHashChain`、`notify`、`notifyMinScore`、`integrity` 和 `maxVerifyBytes` 在装载时确定。`quarantine` 开关即时生效，`notifyCommand` 等命令或路径字段请在 profile 中维护。多个实例共用配置时，保存会合并磁盘上的最新改动，已运行的其他实例不会自动刷新。
+
+**审计连续性**  切换哈希链模式并重启后，首次追加会保留旧日志段，按新格式另起一段。每个带链段单独校验。尾行损坏时插件保留原文件，`write_guard_status` 中的 `auditHealth` 会显示写入失败次数和最近成功时间。
 
 ## 证据
 
@@ -306,7 +310,7 @@ cd dsh-write-guard
 node --test
 ```
 
-当前 **266 个单元测试**，全部通过。
+测试数量和结果以当前检出的版本运行 `node --test` 为准。可用 `npm run test:smoke` 单独检查插件装载和工具调用。
 
 **单元测试**覆盖设置路由（信任检查失败即拒绝、413/400、原型污染、只保存 diff、面板与配置字段一致性），以及三条写入路径：
 

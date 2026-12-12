@@ -70,7 +70,7 @@ write-guard（内容 + shell + 写后校验）
     mode: enforce       # enforce | dry-run | off
 ```
 
-如果不确定现有项目会触发哪些规则，可先用 `dry-run` 跑一两天。本插件只记录“本来会拦什么”，不执行拦截；看过日志后再切回 `enforce`。
+如果不确定现有项目会触发哪些规则，可先用 `dry-run` 跑一两天。启用写后校验时，能定位的文件也会读回检查。试运行只记录结果，不拦截、不隔离、不发通知。日志中的 `skipped` 表示没有完成读回。看过日志后再切回 `enforce`。
 
 ### 在 DSH 设置里改
 
@@ -87,6 +87,8 @@ write-guard（内容 + shell + 写后校验）
 Agent 会调用 `write_guard_config`。改动保存在 `<DSH_HOME>/write-guard/config.json`，优先于 profile。想重新跟随 profile，请清除对应的运行时覆盖；只有 profile 也没设时，才会回到插件的出厂默认。`dry-run` 是全局模式，不会在两天后自动切回。
 
 大多数检测开关保存后即可生效，包括 `quarantine`。`audit`、`notify`、`integrity` 改动后要重启。还有一些非面板参数也是启动时读取，例如写后校验的大小上限。
+
+面板会列出待重启的字段。点击「清除本面板的覆盖」只恢复面板里的项目。要恢复工具单独设置的阈值，请用 `write_guard_config` 的 `clear` 指定相应字段。该工具返回的 `config` 表示保存值，`effective` 表示本实例的实际值。
 
 按类别开关（`shellChecks`）可以关掉某一类检测：
 

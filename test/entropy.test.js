@@ -5,6 +5,12 @@ import { scanEntropy, shannonEntropy } from '../lib/entropy.js'
 
 const config = { threshold: 4.5, minLength: 200 }
 
+test('separated runs retain their full lengths at the beginning, middle and end', () => {
+  const token = '0123456789abcdef'.repeat(13)
+  const runs = scanEntropy(token + ' ' + token + '文' + token, config)
+  assert.deepEqual(runs.map(run => run.length), [208, 208, 208])
+})
+
 test('random base64-like payload is flagged', () => {
   // A uniform sweep of the 64-symbol base64 alphabet: deterministic, and its
   // entropy is exactly log2(64) = 6 bits per symbol.

@@ -16,10 +16,32 @@ import {
   extname,
 } from '../lib/scanner.js'
 import { matchesAny } from '../lib/glob.js'
+import { RULES } from '../lib/patterns.js'
 import { quarantineWrite, safeName } from '../lib/quarantine.js'
 import { createAudit, verifyChain } from '../lib/audit.js'
 
 const cfg = normalizeConfig({ audit: false, quarantine: false })
+
+test('large file probe shortcut agrees with per-rule checks including custom and folded probes', () => {
+  const custom = { id: 'note', category: 'custom', severity: 20, title: 'note', probe: ['weekly'], patterns: [/weekly/i] }
+  const rules = [...RULES, custom]
+  // Cloning probe lists deliberately disables the built-in identity shortcut.
+  const reference = rules.map(rule => ({ ...rule, probe: rule.probe?.slice() }))
+  const padding = 'note\n'.repeat(14000)
+  for (const tail of ['weekly report', 'ｗｅｅｋｌｙ', 'a'.repeat(3000) + '$', 'file.txt', '版本记录']) {
+    const text = padding + tail
+    assert.deepEqual(scanText(text, cfg, rules), scanText(text, cfg, reference))
+  }
+})
+
+test('long line scan respects exact boundaries, mixed newlines, final lines and Unicode', () => {
+  const hit = text => scanText(text, cfg).hits.some(h => h.id === 'obfuscation-long-line')
+  const line = '文'.repeat(3000)
+  assert.equal(hit('$' + line.slice(1)), false)
+  assert.equal(hit('$\r' + line + '\r\n' + line + '\n;'), false)
+  assert.equal(hit('short\r\n' + line + ';'), true)
+  assert.equal(hit('{' + line + '\rshort'), true)
+})
 
 function write(path, content, config = cfg) {
   return scanToolCall({ name: 'write', args: { file_path: path, content } }, config)

@@ -1,6 +1,6 @@
 {
   "name": "dsh-write-guard",
-  "version": "0.6.12",
+  "version": "0.6.13",
   "description": "dsh防护（dsh-write-guard）是面向 DeepSeek Harness 的 DSH 文件写入防护插件，支持写前检查、写后读回校验和审计记录。File write guard for DSH agents with pre-write checks, post-write verification, and audit logging.",
   "type": "module",
   "main": "index.js",
@@ -33,6 +33,7 @@
   },
   "scripts": {
     "test": "node --test",
+    "test:smoke": "node scripts/smoke.mjs",
     "test:watch": "node --test --watch"
   },
   "engines": {

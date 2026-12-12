@@ -23,18 +23,20 @@
  * @module dsh-write-guard
  */
 
-import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { DEFAULT_CONFIG, normalizeConfig } from './lib/config.js'
+import { readOverrides, updateOverrides } from './lib/runtime-file.js'
 import { scanToolCall, extname } from './lib/scanner.js'
-import { extractShellWrites, writeCategory } from './lib/shell.js'
+import { extractShellWrites, linkShellMoves, writeCategory } from './lib/shell.js'
 import { BINARY_EXTENSIONS, RULES, SCRIPT_EXTENSIONS } from './lib/patterns.js'
 import { findRulesFile, loadRulesFile, mergeRules, RULES_FILE_NAME } from './lib/rules-file.js'
 import { createAudit, defaultAuditFile, defaultQuarantineDir, dshHome, verifyChain } from './lib/audit.js'
 import { createNotifier } from './lib/notify.js'
 import { createVerifier } from './lib/postwrite.js'
+import { patchRefused, patchTargets, reconcilePatch } from './lib/patch.js'
 import { quarantineWrite } from './lib/quarantine.js'
 import { verifyIntegrity } from './lib/integrity.js'
 
@@ -46,7 +48,7 @@ export const name = 'write-guard'
  * optional: a profile that serves the UI over file:// has no web server, and
  * requiring it there would keep the whole guard from activating.
  */
-export const inject = ['tools', 'webServer', 'connection']
+export const inject = ['tools']
 
 const WRITE_TOOL_NAMES = new Set(['write', 'edit', 'str_replace_editor', 'apply_patch'])
 const SHELL_TOOL_NAMES = new Set(['bash', 'pwsh', 'powershell', 'cmd'])
@@ -131,7 +133,7 @@ function escalates(previous, next) {
 const SWITCH_GROUPS = Object.freeze({
   '判定': ['mode', 'blockThreshold', 'askThreshold', 'onScannerError'],
   '扫描预算': ['maxScanBytes', 'maxContentBytes', 'maxVerifyBytes', 'truncatePolicy'],
-  '路径': ['scriptPolicy', 'docPolicy', 'blockBinaries', 'ignorePaths'],
+  '路径': ['scriptPolicy', 'docPolicy', 'blockBinaries'],
   '内容检测': ['entropy', 'entropyThreshold', 'entropyMinLength', 'homoglyph', 'contentChecks'],
   'Shell 写入': ['shellGuard', 'shellUnknownPolicy', 'shellChecks'],
   '写后校验': ['verifyWrites', 'verifyPolicy'],
@@ -180,7 +182,7 @@ function mergeRuntime(current, set, clear) {
 }
 
 /**
- * Switches a runtime override may touch: exactly what the panel shows.
+ * Switches a runtime override may touch. The panel edits a subset.
  *
  * Deliberately excluded are the fields that name a command or a path
  * (`notifyCommand`, `auditFile`, `quarantineDir`, `rulesFile`, `ignorePaths`,
@@ -295,6 +297,11 @@ function publicConfig(config) {
   return {
     mode: config.mode,
     thresholds: { block: config.blockThreshold, ask: config.askThreshold },
+    maxScanBytes: config.maxScanBytes,
+    maxContentBytes: config.maxContentBytes,
+    maxVerifyBytes: config.maxVerifyBytes,
+    truncatePolicy: config.truncatePolicy,
+    onScannerError: config.onScannerError,
     scriptPolicy: config.scriptPolicy,
     docPolicy: config.docPolicy,
     blockBinaries: config.blockBinaries,
@@ -303,11 +310,15 @@ function publicConfig(config) {
     verifyWrites: config.verifyWrites,
     verifyPolicy: config.verifyPolicy,
     entropy: config.entropy,
+    entropyThreshold: config.entropyThreshold,
+    entropyMinLength: config.entropyMinLength,
     homoglyph: config.homoglyph,
     quarantine: config.quarantine,
     audit: config.audit,
+    auditHashChain: config.auditHashChain,
     integrity: config.integrity,
     notify: config.notify,
+    notifyMinScore: config.notifyMinScore,
     shellChecks: config.shellChecks,
     contentChecks: config.contentChecks,
     // Only the switch names that differ from the defaults. The values of
@@ -326,6 +337,7 @@ function renderConfig(value) {
     `内容检测：${off(c.contentChecks).join(', ') || '全部开启'}`,
   ]
   if (value.file) lines.push(`已写入 ${value.file}`)
+  if (value.pendingRestart?.length) lines.push(`重启后生效：${value.pendingRestart.join('、')}`)
   if (value.available) {
     lines.push('可改开关：' + Object.entries(value.available).map(([g, keys]) => `${g}=${keys.join('/')}`).join('；'))
   }
@@ -349,12 +361,11 @@ export function apply(ctx, rawConfig = {}) {
   // Runtime overrides written by `write_guard_config`. They sit on top of the
   // loader config so a switch can be flipped without editing the profile.
   const runtimeConfigFile = join(dshHome(), 'write-guard', 'config.json')
-  let runtimeConfig = {}
+  let initialOverrides = {}
   try {
-    const parsed = JSON.parse(readFileSync(runtimeConfigFile, 'utf8'))
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) runtimeConfig = parsed
-  } catch {
-    // Missing or malformed: the loader config stands.
+    initialOverrides = readOverrides(runtimeConfigFile)
+  } catch (error) {
+    ctx.logger?.warn?.(`write-guard: cannot load runtime settings, using profile: ${error.message}`)
   }
   /**
    * Three layers: shipped defaults ← profile config ← runtime override.
@@ -364,7 +375,7 @@ export function apply(ctx, rawConfig = {}) {
    * wholesale replace the profile's group (`contentChecks: { obfuscation: false }`),
    * silently flipping the unrelated sibling back to its default.
    */
-  const mergeConfig = () => {
+  const mergeConfig = (runtimeConfig) => {
     const merged = { ...rawConfig, ...runtimeConfig }
     for (const group of Object.keys(CHECK_GROUP_KEYS)) {
       const fromProfile = rawConfig[group]
@@ -377,8 +388,23 @@ export function apply(ctx, rawConfig = {}) {
     }
     return normalizeConfig(merged)
   }
-  let config = mergeConfig()
+  const mountedConfig = mergeConfig(initialOverrides)
+  let savedConfig = mountedConfig
+  let config = mountedConfig
   const builtinRules = RULES
+
+  function pendingRestart() {
+    return [...RESTART_ONLY].filter((key) => RUNTIME_KEYS.has(key) && savedConfig[key] !== mountedConfig[key])
+  }
+
+  function settingsSnapshot() {
+    return {
+      config: publicConfig(savedConfig),
+      effective: publicConfig(config),
+      pendingRestart: pendingRestart(),
+      restartOnly: [...RESTART_ONLY],
+    }
+  }
 
   /**
    * Persist overrides and rebuild the live config. Shared by the
@@ -387,48 +413,26 @@ export function apply(ctx, rawConfig = {}) {
    * @param {Record<string, unknown>} set
    * @param {string[]} clear
    */
-  const saveRuntimeConfig = (set, clear) => {
+  const saveRuntimeConfig = async (set, clear) => {
     assertRuntimePatch(set, clear)
-    const next = mergeRuntime(runtimeConfig, set, clear)
-    // Validate the *effective* config before touching the disk: writing first
-    // and normalizing afterwards means an invalid value is stored, silently
-    // reverted to a shipped default, and still reported as "saved".
-    const previous = runtimeConfig
-    runtimeConfig = next
-    let candidate
-    try {
-      candidate = mergeConfig()
-    } catch (error) {
-      runtimeConfig = previous
-      throw Object.assign(new Error(error instanceof Error ? error.message : String(error)), {
-        statusCode: 400,
-      })
-    }
-    const rejected = invalidRuntimeValue(next, candidate)
-    if (rejected) {
-      runtimeConfig = previous
-      throw Object.assign(new Error(rejected), { statusCode: 400 })
-    }
-    // The in-memory override is rolled back if the write fails, otherwise the
-    // live config and the file would disagree until the next restart.
-    const temp = `${runtimeConfigFile}.${process.pid}.tmp`
-    try {
-      mkdirSync(dirname(runtimeConfigFile), { recursive: true, mode: 0o700 })
-      writeFileSync(temp, JSON.stringify(next, null, 2), { encoding: 'utf8', mode: 0o600 })
-      renameSync(temp, runtimeConfigFile)
-    } catch (error) {
-      runtimeConfig = previous
+    savedConfig = await updateOverrides(runtimeConfigFile, (current) => {
+      const overrides = mergeRuntime(current, set, clear)
+      let candidate
       try {
-        rmSync(temp, { force: true })
-      } catch {
-        // A leftover temp file is harmless; the rename never happened.
+        candidate = mergeConfig(overrides)
+      } catch (error) {
+        throw Object.assign(new Error(error.message), { statusCode: 400 })
       }
-      throw Object.assign(new Error(`failed to persist config: ${error instanceof Error ? error.message : String(error)}`), {
-        statusCode: 500,
-      })
-    }
-    config = candidate
-    return { ok: true, config: publicConfig(config), file: runtimeConfigFile, applied: 'immediately' }
+      const rejected = invalidRuntimeValue(overrides, candidate)
+      if (rejected) throw Object.assign(new Error(rejected), { statusCode: 400 })
+      return { overrides, candidate }
+    })
+    // Keep the running services and the reported live policy in sync.
+    config = { ...savedConfig }
+    for (const key of RESTART_ONLY) config[key] = mountedConfig[key]
+    const snapshot = settingsSnapshot()
+    const applied = snapshot.pendingRestart.length ? 'restart-required' : 'immediately'
+    return { ok: true, ...snapshot, file: runtimeConfigFile, applied }
   }
 
   const audit = config.audit
@@ -475,42 +479,56 @@ export function apply(ctx, rawConfig = {}) {
 
   // --- rules ---------------------------------------------------------------
   const ruleCache = new Map() // file -> { mtimeMs, rules }
-  let lastRulesFile = ''
   // Walking up from cwd on every write is a stat storm; cache the discovery
   // for a few seconds and let the mtime check below handle edits.
   let discovery = { cwd: '', file: null, at: 0 }
 
-  function discoverRulesFile(cwd) {
+  function discoverRulesFile(cwd, refresh = false) {
     if (config.rulesFile) return resolve(config.rulesFile)
     const now = Date.now()
-    if (discovery.cwd === cwd && now - discovery.at < 5000) return discovery.file
+    if (!refresh && discovery.cwd === cwd && now - discovery.at < 5000) return discovery.file
     const file = findRulesFile(cwd)
     discovery = { cwd, file, at: now }
     return file
   }
 
   function effectiveRules(cwd) {
-    const file = discoverRulesFile(cwd)
+    return rulesForFile(discoverRulesFile(cwd))
+  }
+
+  function rulesForFile(file, reload = false) {
     if (!file) return builtinRules
-    lastRulesFile = file
+    const cached = ruleCache.get(file)
     try {
       const stat = statSync(file)
-      const cached = ruleCache.get(file)
-      if (cached && (!config.watchRules || cached.mtimeMs === stat.mtimeMs)) return cached.rules
+      if (!reload && cached && (!config.watchRules || cached.mtimeMs === stat.mtimeMs)) return cached.rules
       const { rules } = loadRulesFile(file)
       const merged = mergeRules(builtinRules, rules)
       ruleCache.set(file, { mtimeMs: stat.mtimeMs, rules: merged })
       ctx.logger?.info?.(`write-guard: loaded ${rules.length} custom rule(s) from ${file}`)
       return merged
     } catch (error) {
+      // Explicit reload must report the error even if a previous set remains active.
+      if (reload) throw error
       const message = error instanceof Error ? error.message : String(error)
       ctx.logger?.warn?.(`write-guard: rules file rejected (${message}); keeping previous rules`)
-      const cached = ruleCache.get(file)
       if (cached) return cached.rules
       // With no known-good project policy, fail closed instead of silently
       // dropping every custom constraint because the file is malformed.
       throw new Error(`rules file rejected: ${message}`)
     }
+  }
+
+  function rulesStatus(cwd) {
+    const file = discoverRulesFile(cwd)
+    const status = { builtin: builtinRules.length, file: file || `(未找到 ${RULES_FILE_NAME})`, customLoaded: 0 }
+    try {
+      status.customLoaded = rulesForFile(file).length - builtinRules.length
+    } catch (error) {
+      // Keep diagnostics accessible if the first load of this project's rules failed.
+      status.error = error instanceof Error ? error.message : String(error)
+    }
+    return status
   }
 
   function readVersion() {
@@ -531,7 +549,7 @@ export function apply(ctx, rawConfig = {}) {
   // ---------------------------------------------------------------------
   // Shared bookkeeping for a scan result
   // ---------------------------------------------------------------------
-  function finalize(exec, scan, source) {
+  function finalize(exec, scan, source, patch) {
     stats.scanned++
     if (scan.decision === 'allow') stats.allowed++
     else if (scan.decision === 'ask') stats.asked++
@@ -540,6 +558,7 @@ export function apply(ctx, rawConfig = {}) {
     const callId = String(exec.callId ?? '')
     const record = {
       event: 'write-decision',
+      ...(patch && { patch }),
       tool: exec.name,
       callId,
       source,
@@ -576,7 +595,7 @@ export function apply(ctx, rawConfig = {}) {
       quarantineFile: record.quarantineFile ?? null,
     })
     audit?.append(record)
-    notifier.alert({
+    if (!scan.dryRun) notifier.alert({
       target: scan.path,
       decision: scan.decision,
       score: scan.score,
@@ -598,45 +617,55 @@ export function apply(ctx, rawConfig = {}) {
     const cwd = exec.agent?.session?.header?.cwd ?? process.cwd()
     let verdict = 'allow'
     let reason = ''
-    /** @type {{ path: string, cwd: string, absPath: string, tool: string, expectedSha: string|null, decision: string, allowAbsent: boolean }[]} */
+    // Preserve patch order until the host reports which operations ran.
     const pendingVerify = []
+    const byPath = new Map()
     const rememberWrite = (write, tool, expectedSha, decision) => {
-      if (!config.verifyWrites || config.mode === 'dry-run' || decision === 'deny') return
+      if (!config.verifyWrites || (config.mode !== 'dry-run' && decision === 'deny')) return
       // A dynamic target (variable, substitution, glob) is not the path Node
       // can open later; verifying it would report the wrong file as missing.
-      if (write.dynamic) return
+      if (write.dynamic) {
+        audit?.append({ event: 'write-verify', tool, callId: String(exec.callId ?? ''), target: write.path,
+          status: 'skipped', dryRun: config.mode === 'dry-run', reason: 'dynamic target or unresolved working directory' })
+        return
+      }
       const absPath = verifier.absolutePath(write.path, cwd)
-      const previous = pendingVerify.find((item) => item.absPath === absPath)
+      const previous = byPath.get(absPath)
       if (previous) {
         if (!write.skipVerify) previous.allowAbsent = false
         return
       }
-      pendingVerify.push({ path: write.path, cwd, absPath, tool, expectedSha, decision, allowAbsent: !!write.skipVerify })
+      const info = { path: write.path, cwd, absPath, tool, expectedSha, decision,
+        allowAbsent: !!write.skipVerify, dryRun: config.mode === 'dry-run', patch: write.patch }
+      if (!write.patch) byPath.set(absPath, info)
+      pendingVerify.push(info)
     }
 
     try {
       // --- direct file writes ---------------------------------------------
       if (WRITE_TOOL_NAMES.has(exec.name)) {
         const rules = effectiveRules(cwd)
-        const scan = scanToolCall({ name: exec.name, args: exec.arguments, cwd }, config, rules)
-        if (scan) {
-          finalize(exec, scan, 'tool')
-          if (scan.decision !== 'allow' || scan.dryRun) {
-            verdict = worst(verdict, scan.dryRun ? 'allow' : scan.decision)
-            reason = reason || scan.reason
+        const inspect = (name, args, patch) => {
+          const scan = scanToolCall({ name, args, cwd }, config, rules)
+          if (!scan) return
+          finalize(exec, scan, 'tool', patch)
+          if (!scan.dryRun && escalates(verdict, scan.decision)) {
+            verdict = scan.decision
+            reason = scan.reason
           }
-          if (scan.path && exec.name !== 'apply_patch') {
-            // An approved `ask` still needs verification. Only a plain `write`
-            // has a one-to-one relation between the scanned string and the
-            // expected on-disk bytes; edits verify by full rescan. Multi-file
-            // apply_patch needs per-operation targets and is not guessed here.
-            rememberWrite(
-              { path: scan.path },
-              exec.name,
-              exec.name === 'write' ? scan.sha256 || null : null,
-              scan.decision,
-            )
+          // Only full replacements and additions have a known final hash.
+          if (scan.path && name !== 'apply_patch') {
+            const sha = exec.name === 'write' || patch?.kind === 'add' ? scan.sha256 || null : null
+            rememberWrite({ path: scan.path, patch }, exec.name, sha, scan.decision)
           }
+        }
+        const targets = exec.name === 'apply_patch' ? patchTargets(exec.arguments) : []
+        if (targets.length) {
+          for (const { path, content, ...patch } of targets) {
+            inspect('write', { file_path: path, content }, patch)
+          }
+        } else {
+          inspect(exec.name, exec.arguments)
         }
       }
 
@@ -722,8 +751,9 @@ export function apply(ctx, rawConfig = {}) {
             }
             // Extraction targets are directories and need a recursive scanner;
             // file-producing redirects/downloads can be verified directly.
-            if (write.source !== 'extract' && !write.dynamic) rememberWrite(write, exec.name, null, decision)
+            if (write.source !== 'extract') rememberWrite(write, exec.name, null, decision)
           }
+          if (config.shellChecks.copy !== false) linkShellMoves(extracted, pendingVerify, cwd)
         }
       }
     } catch (error) {
@@ -739,7 +769,7 @@ export function apply(ctx, rawConfig = {}) {
 
     if (pendingVerify.length > 0 && verdict !== 'deny') {
       const remembered = verifier.remember(exec, pendingVerify)
-      if (!remembered && config.verifyPolicy === 'block') {
+      if (!remembered && config.mode !== 'dry-run' && config.verifyPolicy === 'block') {
         verdict = 'deny'
         reason = 'write-guard：无法关联写后校验（缺少 callId 或待校验队列已满），本次写入未执行'
       } else if (!remembered) {
@@ -759,21 +789,39 @@ export function apply(ctx, rawConfig = {}) {
     // callId entry that a later invocation accidentally picks up.
     const infos = verifier.take(exec)
     const decision = await next()
-    if (infos.length === 0 || decision?.kind === 'block') return decision
-    // A failed tool (including a rejected `ask`) usually wrote nothing, so a
-    // missing target is expected and must not replace the real error. If the
-    // file does exist, the command ran partially and still gets verified: a
-    // failing command must not become a way to skip the post-write scan.
+    if (infos.length === 0 || decision?.kind === 'block' || config.mode === 'off' || !config.verifyWrites) return decision
+    // Only the host's structured pre-dispatch failures prove the body never
+    // ran. An ordinary tool error can leave partial output on disk.
     const failed = result?.isError === true
+    const error = result?.error?.info
+    const neverRan = failed && (
+      (error?.name === 'ApprovalError' && ['APPROVAL_REJECTED', 'APPROVAL_CANCELLED', 'APPROVAL_UNAVAILABLE'].includes(error.code))
+      || (error?.name === 'AbortError' && error.code === 'ABORTED_BEFORE_DISPATCH')
+      || (exec.name === 'apply_patch' && patchRefused(result))
+    )
+    const dryRun = infos[0].dryRun || config.mode === 'dry-run'
 
     let blocked = null
     const block = (text) => {
-      if (config.verifyPolicy === 'block' && !blocked) {
+      if (!dryRun && config.verifyPolicy === 'block' && !blocked) {
         blocked = { kind: 'block', feedback: [{ type: 'text', text }] }
       }
     }
 
+    if (exec.name === 'apply_patch' && !neverRan) reconcilePatch(infos, result)
     for (const info of infos) {
+      const check = { event: 'write-verify', tool: exec.name, callId: String(exec.callId ?? ''), target: info.path, dryRun }
+      if (info.patch) check.patch = { ...info.patch, outcome: info.outcome }
+      if (neverRan || info.skip) {
+        audit?.append({ ...check, status: 'skipped', reason: neverRan ? error.code : info.skip })
+        continue
+      }
+      if (info.patch?.kind === 'delete') {
+        const removal = verifier.verifyDeletion(info)
+        audit?.append({ ...check, ...removal })
+        if (removal.status !== 'deleted' && !failed) block(`write-guard: 无法确认补丁已删除 ${info.path}，请核对实际结果。`)
+        continue
+      }
       const verified = verifier.verify(info)
       stats.verified++
 
@@ -781,12 +829,11 @@ export function apply(ctx, rawConfig = {}) {
       // An existing file still goes through the hash and full-file scan.
       if (verified.status === 'missing' && (failed || (info.allowAbsent && verified.code === 'ENOENT'))) {
         audit?.append({
-          event: 'write-verify',
-          tool: exec.name,
-          callId: String(exec.callId ?? ''),
-          target: info.path,
+          ...check,
           status: 'skipped',
-          reason: failed ? 'tool result is an error and no file exists' : 'short-circuited shell branch and no file exists',
+          reason: failed ? 'tool result is an error and no file exists'
+            : info.movedTo ? 'intermediate shell file moved to ' + info.movedTo
+            : 'short-circuited shell branch and no file exists',
         })
         continue
       }
@@ -794,17 +841,14 @@ export function apply(ctx, rawConfig = {}) {
       if (verified.status !== 'ok') {
         if (verified.status === 'tampered') stats.tampered++
         audit?.append({
-          event: 'write-verify',
-          tool: exec.name,
-          callId: String(exec.callId ?? ''),
-          target: info.path,
+          ...check,
           status: verified.status,
           expected: info.expectedSha?.slice(0, 16) ?? null,
           actual: verified.actualSha?.slice(0, 16) ?? null,
           size: verified.size,
           reason: verified.reason,
         })
-        notifier.alert({
+        if (!dryRun) notifier.alert({
           target: info.path,
           decision: 'deny',
           score: config.blockThreshold,
@@ -840,20 +884,18 @@ export function apply(ctx, rawConfig = {}) {
         // A .ps1 that was already reviewed as `ask` must not be blocked again
         // merely because the post-pass sees the same script extension.
         if (rescan && escalates(info.decision, rescan.decision)) {
-          stats.rescanBlocked++
+          if (!dryRun && config.verifyPolicy === 'block') stats.rescanBlocked++
           let quarantineFile = null
           const record = {
+            ...check,
             event: 'write-rescan',
-            tool: exec.name,
-            callId: String(exec.callId ?? ''),
-            target: info.path,
             decision: rescan.decision,
             score: rescan.score,
             sha256: verified.actualSha,
             hits: rescan.hits.map((h) => ({ id: h.id, severity: h.severity, title: h.title })),
             fullBytes: verified.size,
           }
-          if (config.quarantine && verified.text) {
+          if (!dryRun && config.quarantine && verified.text) {
             quarantineFile = quarantineWrite(
               quarantineDir,
               { ...record, path: info.path },
@@ -862,7 +904,7 @@ export function apply(ctx, rawConfig = {}) {
             record.quarantineFile = quarantineFile
           }
           audit?.append(record)
-          notifier.alert({
+          if (!dryRun) notifier.alert({
             target: info.path,
             decision: rescan.decision,
             score: rescan.score,
@@ -875,15 +917,14 @@ export function apply(ctx, rawConfig = {}) {
               `（${rescan.hits.map((h) => h.id).join(',') || '路径/字节检查'}，风险分 ${rescan.score}）。` +
               '文件已经落盘且未自动删除或回滚，请停止后续执行并人工核对。',
           )
+        } else if (dryRun || info.patch) {
+          audit?.append({ ...check, status: 'ok', size: verified.size })
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         ctx.logger?.warn?.(`write-guard: post-write rescan failed for ${info.path}: ${message}`)
         audit?.append({
-          event: 'write-verify',
-          tool: exec.name,
-          callId: String(exec.callId ?? ''),
-          target: info.path,
+          ...check,
           status: 'unverified',
           reason: `post-write rescan failed: ${message}`,
         })
@@ -1002,7 +1043,8 @@ export function apply(ctx, rawConfig = {}) {
       },
       timeoutMs: 5_000,
       isConcurrencySafe: () => true,
-      async execute() {
+      async execute(args, exec) {
+        const cwd = exec?.agent?.session?.header?.cwd ?? process.cwd()
         return {
           mode: config.mode,
           blockThreshold: config.blockThreshold,
@@ -1011,15 +1053,14 @@ export function apply(ctx, rawConfig = {}) {
           docPolicy: config.docPolicy,
           shellGuard: config.shellGuard,
           verifyWrites: config.verifyWrites,
-          stats,
-          rules: {
-            builtin: builtinRules.length,
-            file: lastRulesFile || `(未找到 ${RULES_FILE_NAME})`,
-            customLoaded: [...ruleCache.values()].reduce((n, entry) => n + (entry.rules.length - builtinRules.length), 0),
-          },
+          pendingRestart: pendingRestart(),
+          maxVerifyBytes: config.maxVerifyBytes,
+          stats: { ...stats },
+          rules: rulesStatus(cwd),
           integrity,
           recent: recent.list(),
           auditFile: config.audit ? config.auditFile || defaultAuditFile() : '',
+          auditHealth: audit?.status() ?? null,
           quarantineDir: config.quarantine ? quarantineDir : '',
         }
       },
@@ -1030,7 +1071,7 @@ export function apply(ctx, rawConfig = {}) {
     defineTool({
       name: 'write_guard_config',
       description:
-        'Read or change write-guard switches at runtime. Call with no arguments to list the current settings and every available switch. Call with `set` (and optionally `clear`) to change them: values are merged, written to <DSH_HOME>/write-guard/config.json, and applied immediately. Setting a nested object only changes the keys you pass, so flipping one category leaves the others alone. Changes to audit/quarantine/notify/integrity only take effect after a restart.',
+        'Read or change write-guard switches. With no arguments list settings and available switches. Use set or clear to change overrides in <DSH_HOME>/write-guard/config.json. Nested groups merge per key. config shows the saved policy and effective shows the running policy. Changes listed in pendingRestart require a restart.',
       parameters: {
         type: 'object',
         properties: {
@@ -1043,7 +1084,7 @@ export function apply(ctx, rawConfig = {}) {
           clear: {
             type: 'array',
             items: { type: 'string' },
-            description: 'Switch names to revert to the shipped default, e.g. ["shellChecks"].',
+            description: 'Switch names to restore from the profile or its defaults, e.g. ["shellChecks"].',
           },
         },
       },
@@ -1057,10 +1098,10 @@ export function apply(ctx, rawConfig = {}) {
         const set = args?.set && typeof args.set === 'object' && !Array.isArray(args.set) ? args.set : null
         const clear = Array.isArray(args?.clear) ? args.clear.map(String) : []
         if (!set && clear.length === 0) {
-          return { ok: true, config: publicConfig(config), available: availableSwitches() }
+          return { ok: true, ...settingsSnapshot(), available: availableSwitches() }
         }
         try {
-          return saveRuntimeConfig(set ?? {}, clear)
+          return await saveRuntimeConfig(set ?? {}, clear)
         } catch (error) {
           return { ok: false, error: error instanceof Error ? error.message : String(error) }
         }
@@ -1099,26 +1140,22 @@ export function apply(ctx, rawConfig = {}) {
       isConcurrencySafe: () => true,
       async execute(args, exec) {
         const cwd = exec?.agent?.session?.header?.cwd ?? process.cwd()
-        const file = config.rulesFile ? resolve(config.rulesFile) : findRulesFile(cwd)
-        if (!file) {
-          return { ok: true, file: '', builtin: builtinRules.length, total: builtinRules.length }
-        }
+        // Refresh cached misses and changes in which ancestor owns the nearest rules.
+        const file = discoverRulesFile(cwd, true) ?? ''
         try {
-          const { rules } = loadRulesFile(file)
-          ruleCache.set(file, { mtimeMs: statSync(file).mtimeMs, rules: mergeRules(builtinRules, rules) })
-          lastRulesFile = file
+          const rules = rulesForFile(file, true)
           return {
             ok: true,
             file,
             builtin: builtinRules.length,
-            total: builtinRules.length + rules.length,
+            total: rules.length,
           }
         } catch (error) {
           return {
             ok: false,
             file,
             builtin: builtinRules.length,
-            total: builtinRules.length,
+            total: ruleCache.get(file)?.rules.length ?? builtinRules.length,
             error: error instanceof Error ? error.message : String(error),
           }
         }
@@ -1178,16 +1215,9 @@ export function apply(ctx, rawConfig = {}) {
   // one (Electron over file:// + IPC) simply has no panel and the switches stay
   // reachable through the `write_guard_config` tool.
   // ---------------------------------------------------------------------
-  // Cordis throws on a service property that was not declared in `inject`, and
-  // the desktop profile has no web server at all, so both paths stay guarded.
-  let webServer
-  try {
-    webServer = typeof ctx.get === 'function' ? ctx.get('webServer') : undefined
-    if (!webServer) webServer = ctx.webServer
-  } catch {
-    webServer = undefined
-  }
-  if (webServer && typeof webServer.register === 'function') {
+  function mountSettings(ctx) {
+    const webServer = ctx.get?.('webServer') ?? ctx.webServer
+    if (typeof webServer?.register !== 'function') return
     // Every failure mode must reject: resolving to '' would be parsed as an
     // empty patch and answered with 200, and `req.destroy()` alone can leave
     // the promise pending forever.
@@ -1269,13 +1299,12 @@ export function apply(ctx, rawConfig = {}) {
           if (method === 'GET') {
             sendJson(res, 200, {
               ok: true,
-              config: publicConfig(config),
+              ...settingsSnapshot(),
               available: availableSwitches(),
               defaults: publicConfig(normalizeConfig({})),
               // The logical path only: the panel has no use for the host's
               // directory layout, and the browser should not learn it.
               file: join('<DSH_HOME>', 'write-guard', 'config.json'),
-              restartOnly: [...RESTART_ONLY],
             })
             return
           }
@@ -1310,17 +1339,16 @@ export function apply(ctx, rawConfig = {}) {
               // file, so an accidental empty POST leaves no trace.
               sendJson(res, 200, {
                 ok: true,
-                config: publicConfig(config),
+                ...settingsSnapshot(),
                 file: join('<DSH_HOME>', 'write-guard', 'config.json'),
                 defaults: publicConfig(normalizeConfig({})),
                 noop: true,
               })
               return
             }
-            const result = saveRuntimeConfig(set, clear)
+            const result = await saveRuntimeConfig(set, clear)
             sendJson(res, 200, {
-              ok: true,
-              config: result.config,
+              ...result,
               // Same logical form as GET: the response should not reveal the
               // host's directory layout either.
               file: join('<DSH_HOME>', 'write-guard', 'config.json'),
@@ -1342,11 +1370,13 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
-  ctx.on('dispose', () => {
-    // Returning the promise lets the host wait for the queued audit records
-    // while a null audit still returns undefined.
-    return audit?.close()
-  })
+  // Bind the route to the lifetime of both Web services. Direct mounts
+  // (including older adapters) may expose only the basic context API.
+  if (typeof ctx.inject === 'function') ctx.inject(['webServer', 'connection'], mountSettings)
+  else mountSettings(ctx)
+  const flush = () => audit?.close()
+  if (typeof ctx.effect === 'function') ctx.effect(() => flush)
+  else ctx.on('dispose', flush)
 }
 
 function formatScan(value) {
@@ -1374,6 +1404,12 @@ function formatStatus(value) {
     value.auditFile ? `审计: ${value.auditFile}` : '审计: 关闭',
     value.quarantineDir ? `隔离区: ${value.quarantineDir}` : '隔离区: 关闭',
   ]
+  if (value.pendingRestart?.length) lines.push(`重启后生效：${value.pendingRestart.join('、')}`)
+  if (value.auditHealth?.failed) {
+    const { failed, lastSuccess, lastError } = value.auditHealth
+    lines.push(`审计写入失败 ${failed} 次，最近成功时间 ${lastSuccess ?? '暂无'}，当前状态 ${lastError ?? '已恢复'}`)
+  }
+  if (value.rules.error) lines.push(`规则加载异常：${value.rules.error}`)
   if (value.recent.length) {
     lines.push('最近决策:')
     for (const item of value.recent.slice(0, 10)) {
